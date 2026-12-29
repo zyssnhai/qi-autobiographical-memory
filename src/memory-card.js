@@ -25,10 +25,12 @@
  *
  * 本文件是纯 Node 模块：桥接进程、插件宿主进程、单测都能直接用。
  */
-import { accountScopeOf } from './qq-account-scope.js';
+import { accountScopeOf, accountTagsAgree } from './qq-account-scope.js';
+import { cardSourceKey } from './autobiography/source.mjs';
 import { vectorEntryGate } from './memory-vector-gate.js';
 import { soulNotesPaths } from './soul-notes.mjs';
 import { privateMessageId } from './private-receipt.js';
+import { segmentView } from './qq-model-view.js';
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
@@ -36,10 +38,11 @@ import { evictionNote, isLongTerm, isRecentUnjudged, planEviction, RECENT_UNJUDG
 import fs from 'node:fs';
 import path from 'node:path';
 import { sliceHead, wellFormed } from './safe-text.js';
-import { computeTextHash, distinctLongMessages, originalTextRef, OWNER_REPLY_MS, isCollectedMemory, qqReplyOrderUnknown, sourceVersion } from './memory-trace.js';
+import { computeTextHash, distinctLongMessages, originalTextRef, validTextHash, OWNER_REPLY_MS, isCollectedMemory, qqReplyOrderUnknown, readVersionedFile, sourceVersion } from './memory-trace.js';
+import { cardOwnerTurn } from './memory-source-cache.js';
 import { inspectReplayEvidence } from './memory-replay.js';
-import { applyJudgments, confirmedJudgments, hasHerJudgment, herScore as herScoreOf, hadJudgmentJournal, judgmentPaths, PROMPT_MAP, promptJudgmentCard } from './memory-judgments.js';
-import { appendUniqueRows, checkArchiveCoverage, evidenceGap } from './memory-archive-proof.js';
+import { applyJudgments, confirmedJudgments, hasHerJudgment, herScore as herScoreOf, hadJudgmentJournal, judgmentHold, judgmentPaths, PROMPT_MAP, promptJudgmentCard, withoutJudgment } from './memory-judgments.js';
+import { appendUniqueRows, checkArchiveCoverage, evidenceGap, inspectArchiveRows, originalGap } from './memory-archive-proof.js';
 import {
   DEFAULT_VISIBILITY_CONTEXT, attachSovereignty, cardSovereignty, createVisibilityGate,
   isPurged, blockedByPurge, inboxReadPolicy, isRecordProtectedFromEviction, loadSovereigntyForMemoryDir, sameArchiveTurn, sovereigntyVersion,
@@ -47,7 +50,7 @@ import {
 import { hasPendingEvents } from './memory-event-recovery.js';
 import { EST_STAGING_FILE, ingestMessagesToTraces } from './memory-est.js';
 import { runQuietConsolidation } from './memory-consolidate.js';
-import { assertNoCoTKeys, explicitInboxDomain, inboxAuthor, inboxPrivate, rawOnlyMessage, inboxReplyFields, inboxSendFields, storedSendFields, cardSendLabel, QQ_ORIGIN, reservedSideName, validQqSend, validStoredReplies, INBOX_ARCHIVE_DIR, RECALLED_MESSAGES_FILE, TAPE_EVENT_KINDS } from './memory-tape-fields.js';
+import { assertNoCoTKeys, validRecallSide, explicitInboxDomain, receivedAuthor, inboxPrivate, restrictedInboxMessage, inboxReplyFields, inboxSendFields, storedSendFields, cardSendLabel, QQ_ORIGIN, reservedSideName, validQqSend, validStoredReplies, INBOX_ARCHIVE_DIR, RECALLED_MESSAGES_FILE, TAPE_EVENT_KINDS, PRIVATE_LETTER_LIMIT, letterHash } from './memory-tape-fields.js';
 
 import { appendInboxRecord, planInboxRead } from './memory-inbox.js';
 export { archiveInboxFileByMonth } from './memory-inbox.js';
@@ -510,14 +513,32 @@ export function normalizeCard(raw) {
   return card;
 }
 
+// 卡与逐句号各有一种常用写法。别把不同读者看到的冲突标签洗成单一账号。
+// 只保留标签本身。错误类型变成空值，不引入其他载荷，单标签的旧卡照常归一。
+function storedAccountFields(row, field) {
+  const account = accountScopeOf(row);
+  const nested = row.payload?.qq_scope;
+  if (accountTagsAgree(row, account)) {
+    return account ? { [field]: account } : {};
+  }
+  const tag = value => accountScopeOf({ qqScope: value });
+  return {
+    ...(row.qqScope !== undefined && { qqScope: tag(row.qqScope) }),
+    ...(row.qq_scope !== undefined && { qq_scope: tag(row.qq_scope) }),
+    ...(nested !== undefined && { payload: { qq_scope: tag(nested) } }),
+  };
+}
+
 // 只保留合并前各句的撤回依据，不复制原文。缺少来源时不能按换行虚构逐句凭据。
 function normalizedRefs(refs) {
   return asArray(refs).filter((ref) => /^sha256:[a-f0-9]{64}$/.test(ref?.text_hash))
     .map((ref) => ({ message_id: String(ref.message_id ?? '').trim(), text_hash: ref.text_hash,
       ...originalTextRef(ref), ...storedSendFields(ref, /^[a-f0-9]{20}$/.test(ref.inbox_key)),
       ...(ref.truncated === true && { truncated: true }),
-      ...(accountScopeOf(ref) && { qq_scope: accountScopeOf(ref) }),
-      ...(/^[a-f0-9]{20}$/.test(ref.inbox_key) ? { inbox_key: ref.inbox_key } : {}) }));
+      ...storedAccountFields(ref, 'qq_scope'),
+      ...(/^[a-f0-9]{20}$/.test(ref.inbox_key) ? { inbox_key: ref.inbox_key } : {}),
+      ...(typeof ref.reply_to_first === 'string' && privateMessageId(ref.reply_to_first) &&
+        { reply_to_first: ref.reply_to_first }) }));
 }
 
 // 限制一次手选的数量不等于可以截断旧来源。二次合并时祖先编号继续参与收起和真删。
@@ -596,10 +617,11 @@ function normalizeRecord(item) {
     botReply: sliceHead(raw.botReply, 600),
     // 2026-12-13：她的回复按气泡进 inbox 后，用它判断后续气泡是不是同一次回复（见 ingestInboxLines）。
     botReplyAt: String(raw.botReplyAt ?? ''),
-    ...(raw.replyInterrupted === true && { replyInterrupted: true }),
+    ...(raw.replyInterrupted === true && { replyInterrupted: true,
+      ...(validTextHash(raw.replyClosedOn) && { replyClosedOn: raw.replyClosedOn }) }),
     isSelf: raw.isSelf === true,
     conversationKey: String(raw.conversationKey ?? ''),
-    ...(accountScopeOf(raw) && { qqScope: accountScopeOf(raw) }),
+    ...storedAccountFields(raw, 'qqScope'),
     // 「最初」是独立于「重要」的判定：仅和主人的互动，按首次接触的 30 天窗口分档。
     initialTier: ['first10', 'mid10', 'late10', 'after', 'first-meet'].includes(raw.initialTier) ? raw.initialTier : '',
     initialProbability: Number.isFinite(Number(raw.initialProbability)) ? Math.max(0, Math.min(1, Number(raw.initialProbability))) : 0,
@@ -1082,14 +1104,43 @@ export function archiveDecayedToFull(paths, decayed, config = {}, now = Date.now
   return appendFullRows(paths, pending.filter((row) => !blockedByPurge(row, state)), stats, now);
 }
 
+// 旧卡恢复只继承“这里不能再按时间拼接”。封存和离开热卡都不会把
+// 这条边界重新打开。冷档不向旧卡补抄后来的话，也不推进其他会话的水位。
+// 较早的快照可能截在前几个气泡。只借更长的原件确认停拼，
+// 不把后面的话、判断或新原件的复核摘要带回去。
+function closedReplyPrefix(row, saved) {
+  if (!originalGap(row, saved)) return true;
+  const refs = row.messageRefs;
+  if (!refs?.length || !Array.isArray(saved.messageRefs) || saved.messageRefs.length <= refs.length ||
+      !isDeepStrictEqual(refs, saved.messageRefs.slice(0, refs.length))) return false;
+  const self = row.source === 'qq-self';
+  const earlier = self ? row.text : row.botReply;
+  const later = self ? saved.text : saved.botReply;
+  if (!later || typeof later !== 'string' || (earlier && !later.startsWith(earlier + '\n'))) return false;
+  return !originalGap(row, { ...saved, messageRefs: refs,
+    ...(self ? { text: row.text } : { botReply: row.botReply, botReplyAt: row.botReplyAt }) });
+}
+
+function retainArchivedClosures(paths, card, current) {
+  const live = new Set(current.map(r => r.id));
+  const possible = card.records.filter(r => !r.replyInterrupted && !live.has(r.id) && r.conversationKey &&
+    ['qq-owner', 'qq-self', 'pet-owner'].includes(r.source));
+  if (!possible.length || !fs.existsSync(paths.fullJsonl)) return;
+  inspectArchiveRows(paths.fullJsonl, possible, (row, saved) => {
+    if (saved.replyInterrupted !== true || !closedReplyPrefix(row, saved)) return;
+    if (saved.replyClosedOn && cardSourceKey(row) === saved.replyClosedOn) row.replyClosedOn = saved.replyClosedOn;
+    row.replyInterrupted = true;
+  }, { onlyCandidateDuplicates: true });
+}
+
 // 备份截在同一轮回复的中间时，只保留能逐句证明的续写。恢复备份的置顶、判断等属性，
 // 不把当前整张卡的收件水位带回去，否则其他会话在备份之后的消息也会被跳过。
-function retainPendingReplies(card, pending) {
-  const byId = new Map(pending.map((r) => [r.id, r]));
+function retainPendingReplies(card, records) {
+  const byId = new Map(records.map((r) => [r.id, r]));
   const seen = new Set(card.meta.inboxSeen);
   for (const row of card.records) {
     const live = byId.get(row.id);
-    if (!live || row.fullArchivedAt || !row.conversationKey
+    if (!live || !row.conversationKey
       || !['qq-owner', 'qq-self', 'pet-owner'].includes(row.source)
       || ['source', 'platform', 'scope', 'private', 'conversationKey', 'qqScope', 'createdAt'].some((k) => row[k] !== live[k])) continue;
     const field = row.source === 'qq-self' ? 'text' : 'botReply';
@@ -1098,11 +1149,17 @@ function retainPendingReplies(card, pending) {
     const current = live.messageRefs ?? [];
     if (!refs.length || refs.some((ref, i) => ref.message_id !== current[i]?.message_id
       || ref.text_hash !== current[i]?.text_hash || ref.original_text_hash !== current[i]?.original_text_hash
+      || ref.reply_to_first !== current[i]?.reply_to_first
       || !isDeepStrictEqual(ref.qq_send, current[i]?.qq_send))) continue;
     // 恢复较早的同一条待答记录，不能使已经发生过的插话消失后又自动接回去。
     if (live.replyInterrupted && (row[field] === live[field] || !row[field] || live[field]?.startsWith(row[field] + '\n'))) {
+      if (live.replyClosedOn && !row.replyInterrupted && cardSourceKey(row) === live.replyClosedOn) {
+        row.replyClosedOn = live.replyClosedOn;
+      }
       row.replyInterrupted = true;
     }
+    // 此处以下才是保留未封存的续句，热卡和备份都必须在待复核范围。
+    if (live.fullArchivedAt || row.fullArchivedAt) continue;
     if (!live[field] || live[field] === row[field] || (row[field] && !live[field].startsWith(row[field] + '\n'))) continue;
     const delta = current.slice(refs.length);
     if (!delta.length || delta.some((ref) => !ref.inbox_key)) continue;
@@ -1112,6 +1169,9 @@ function retainPendingReplies(card, pending) {
     row.botReplyAt = live.botReplyAt;
     row.lastSeenAt = live.lastSeenAt;
     row.messageRefs = current;
+    if (row.replyInterrupted && live.replyClosedOn && cardSourceKey({ ...row, replyInterrupted: false }) === live.replyClosedOn) {
+      row.replyClosedOn = live.replyClosedOn;
+    }
   }
   card.meta.inboxSeen = [...seen].slice(-5000);
 }
@@ -1145,7 +1205,11 @@ export function beginMemoryCardEdit(paths, { restoreFrom = '', restoreBytes, now
   // 标记并不证明原话/回复完整。保留编辑前快照，防止同号恢复把依据或判断一起降级。
   const before = structuredClone(current?.records ?? []);
   if (restoring) {
-    retainPendingReplies(card, before.filter((r) => !r.fullArchivedAt));
+    retainPendingReplies(card, before);
+    try { retainArchivedClosures(paths, card, before); } catch {
+      return { ok: false, code: 'ARCHIVE_INCOMPLETE', error: '全档无法核对以前的答复边界，未替换热卡',
+        hint: '请保留两份卡，核对全档和同编号的原件。' };
+    }
     applyJudgments(card, confirmedJudgments(paths.dir), now);
   }
   return {
@@ -1229,7 +1293,9 @@ function archiveReader(paths) {
   return (raw) => {
     if (hidden.has(raw?.id) || !gate.isVisible(raw, DEFAULT_VISIBILITY_CONTEXT)) return null;
     if (turns.get(raw.createdAt)?.some((r) => sameArchiveTurn(r, raw))) return null;
-    return normalizeArchivedRecord(raw);
+    // 存档带有早先卡片的保全副本。它不能为归档时已经改变的句子作证。
+    const record = normalizeArchivedRecord(raw);
+    return record ? withoutJudgment(record) : null;
   };
 }
 
@@ -1295,9 +1361,10 @@ export function renderFullMemoryCard(records, { now = Date.now(), truncated = fa
     '# 记忆卡（全量存档）',
     '> ' + sideNote,
     '',
-    `> 更新：${new Date(now).toLocaleString('zh-CN', { hour12: false })} · 全量 ${list.length} 条 · 全部清晰、永不遗忘`,
+    `> 更新：${new Date(now).toLocaleString('zh-CN', { hour12: false })} · 全量 ${list.length} 条 · 归档摘录`,
     '> 这张卡只存档，不参与日常提示词；日常加载的是 `memory-card.md` 的衰减版。',
     '> 需要加载全量记忆时，用控制台「全量记忆卡」搜索，或调用 `recallFullMemory()` 按关键词召回。',
+    '> 这里按归档内容回看，不展示卡片旧批注。当前判断见日常卡，历次变化可按原件编号核对。',
   ];
   if (truncated) lines.push('> 注意：当前只展示部分记录（完整档案见 memory-card-full.jsonl）。');
   for (const [title, records] of sections) {
@@ -1310,13 +1377,7 @@ export function renderFullMemoryCard(records, { now = Date.now(), truncated = fa
         : record.isSelf ? selfSpeakerOf(record) : ownerLike ? ownerLabel : (otherSpeakerOf(record) || '');
       const prefix = who ? `${who}：` : '';
       const reply = record.botReply ? replyPrefix(record, selfLabel) + short(String(record.botReply), 600) : '';
-      // 2026-11-19：完整卡也不再显示插件打分——只写她的判断；没认领就写「未认领」。
-      const her = herScoreOf(record);
-      const judge = her !== null
-        ? `（她认 ${her}${record.herNote ? `：${record.herNote}` : ''}）`
-        : record.herKeep === true ? '（她说要一直留着）'
-          : hasHerJudgment(record) ? `（她认过${record.herNote ? `：${record.herNote}` : ''}）` : '（未认领）';
-      lines.push(`- ${dateOnly(record.createdAt)} [清晰] ${prefix}${short(text, 1200)}${reply}${judge}`);
+      lines.push(`- ${dateOnly(record.createdAt)} [清晰] ${prefix}${short(text, 1200)}${reply}`);
     }
   }
   return lines.join('\n');
@@ -1960,7 +2021,7 @@ function quotedOwner(rows, item, at) {
   const id = privateMessageId(item.replyToMessageId);
   const own = privateMessageId(item.messageId);
   if (!scope || !id || !own || id === own || !validStoredReplies(item) || item.at !== iso(at) ||
-      (item.qq_scope !== undefined && item.qq_scope !== scope) ||
+      !accountTagsAgree(item, scope) ||
       (item.conversation_key !== undefined && item.conversation_key !== item.conversationKey) ||
       (item.platform ?? 'qq') !== 'qq' || item.kind !== 'private' || item.private === false ||
       typeof item.conversationKey !== 'string' || !/^private:[^\s]+$/.test(item.conversationKey) || item.isOwner === true) return null;
@@ -2014,6 +2075,9 @@ function interruptReplies(rows, sameConv, at) {
     if (row.botReply && (row.source === 'pet-owner' || at - timeOf(row.botReplyAt, 0) > QQ_BUBBLE_MS)) continue;
     const age = at - timeOf(row.createdAt, 0);
     if (age >= 0 && age <= (row.source === 'qq-self' ? QQ_SELF_MS : OWNER_REPLY_MS) && sameConv(row)) {
+      // 这次只关闭按相邻时间追加的通道。上一次发言和对它的判断可以原样保留。
+      const before = !row.mergedFrom?.length && row.messageRefs?.length && cardSourceKey(row);
+      if (before) row.replyClosedOn = before;
       row.replyInterrupted = true;
     }
   }
@@ -2046,9 +2110,12 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
     if (Number.isFinite(at) && at > maxAt) maxAt = at;
     // 非文字只可能截断连续性，不写入热卡正文。撤回、收起等限制仍由原有读权和真删屏障处理。
     const media = item.eventKind === 'media_only' || item.eventKind === 'poke';
-    if (rawOnlyMessage(media ? { ...item, eventKind: 'message' } : item) || limits.blocks(item)) continue;
+    // 缺段仍隔开前后的发言，不能把其后的答复挂到前一问。
+    const gap = media || item.truncationUnknown === true;
+    const candidate = media ? { ...item, eventKind: 'message' } : item;
+    if (restrictedInboxMessage(candidate) || limits.blocks(item)) continue;
     const text = String(item.text ?? '').trim();
-    const gapOnly = media || /^\[(图片|表情|转发消息|拍一拍)\]/.test(text);
+    const gapOnly = gap || /^\[(图片|表情|转发消息|拍一拍)\]/.test(text);
     if ((!gapOnly && !text) || text.startsWith('/')) continue;
     if (!appended && watermark && at <= watermark) continue;
     if (options.sovereignty && blockedByPurge(item, options.sovereignty)) continue;
@@ -2067,7 +2134,7 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
       ? [...scope, messageId] : [...scope, at, item.isSelf === true, inboxRef.original_text_hash || text]), 20);
     const legacy = !messageId && !inboxRef.original_text_hash && hash(prefix + `${dateOnly(at)}|${item.senderId ?? ''}|${text}`, 20);
     if (seen.has(inboxKey) || (legacy && seen.has(legacy)) || (messageId && received.has(identity(item, messageId)))) continue;
-    const author = inboxAuthor(item);
+    const author = receivedAuthor(item);
     const isSelf = author === 'self', isOwner = author === 'owner';
     const isPrivate = item.private === true || item.kind === 'private';
     const pet = String(item.platform ?? '').toLowerCase() === 'pet';
@@ -2083,7 +2150,9 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
     if (messageId) received.add(identity(item, messageId));
     const inboxIdentity = { inboxIdentity: inboxKey, inboxMessageId: messageId, inboxRef };
     // 正常顺序的窗内答复沿用热卡续写与离卡核验。补到已读时间以前的旧句不能改动已封存的问答。
-    const canExtend = row => !row.fullArchivedAt || at > watermark;
+    const canExtend = row => (!row.fullArchivedAt || at > watermark) && (pet ||
+      (accountTagsAgree(item, qqScope) && accountTagsAgree(row, qqScope) &&
+        (!row.messageRefs || row.messageRefs.every(ref => accountTagsAgree(ref, qqScope)))));
 
     const direct = item.direct === true || item.quoteSelf === true || isOwner;
     const trackMessage = (record) => {
@@ -2179,23 +2248,21 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
         ? { owner: quotedOwner(thread, item, at) } : dialogueTail(thread, at);
       const cleanReply = redactForMemory(text);
       const prevBubbleAt = owner ? timeOf(owner.botReplyAt, 0) : 0;
-      if (owner && canExtend(owner) && owner.botReply && prevBubbleAt && at >= prevBubbleAt && at - prevBubbleAt <= QQ_BUBBLE_MS
-        && `${owner.botReply}\n${cleanReply}`.length <= 600) {
+      const first = owner && !owner.botReply;
+      const next = owner?.botReply && prevBubbleAt && at >= prevBubbleAt && at - prevBubbleAt <= QQ_BUBBLE_MS
+        && owner.botReply.length + cleanReply.length + 1 <= 600;
+      if (owner && canExtend(owner) && (first || next)) {
+        // 新话已把时间拼接关掉。只有明确指向这一问、且先前关停依据仍完整时，
+        // 才留下本次引用编号，并按新内容重新核定停拼。没有开启时间拼接。
+        const quoted = explicit && owner.replyInterrupted && owner.replyClosedOn &&
+          cardSourceKey({ ...owner, replyInterrupted: false }) === owner.replyClosedOn;
         trackMessage(owner);
-        owner.botReply = `${owner.botReply}\n${cleanReply}`;
+        if (quoted) owner.messageRefs.at(-1).reply_to_first = item.replyToMessageId;
+        owner.botReply = first ? cleanReply.slice(0, 600) : owner.botReply + '\n' + cleanReply;
         owner.botReplyAt = iso(at);
         owner.lastSeenAt = iso(at);
-        touched += 1;
-        continue;
-      }
-      // 最新问题已有回答时，不把下一次独立发言错挂到更早的未答问题上。
-      const recent = owner && canExtend(owner) && !owner.botReply ? owner : null;
-      if (recent) {
-        trackMessage(recent);
-        recent.botReply = cleanReply.slice(0, 600);
-        recent.botReplyAt = iso(at);
-        recent.lastSeenAt = iso(at);
-        recent.recallCount = Math.min(999, (Number(recent.recallCount) || 0) + 1);
+        if (first) owner.recallCount = Math.min(999, (Number(owner.recallCount) || 0) + 1);
+        if (quoted) owner.replyClosedOn = cardSourceKey({ ...owner, replyInterrupted: false });
         touched += 1;
         continue;
       }
@@ -2511,6 +2578,19 @@ function replayExcerpt(record, text, cut, alreadyMarked = false) {
   return mark + prefix + '…';
 }
 
+function shownOwnerTurn({ record, text, excerpt }, raw) {
+  if (!raw || excerpt || record.clarity === 'fuzzy' || record.clarity === 'trace' || isCollectedMemory(record) ||
+      record.text !== raw.text || !raw.text || !text.includes('：' + raw.text)) return null;
+  const shown = redactForMemory(record.text, { scope: record.scope, maxChars: 400 });
+  if (short(shown, record.clarity === 'vivid' ? 320 : 220) !== raw.text) return null;
+  if (raw.botReply) {
+    if (record.botReply !== raw.botReply || !text.includes('：' + raw.botReply)) return null;
+    const reply = redactForMemory(record.botReply, { scope: record.scope, maxChars: 240 });
+    if (short(reply, record.clarity === 'vivid' ? 240 : 160) !== raw.botReply) return null;
+  }
+  return cardOwnerTurn(raw);
+}
+
 function recordLine(record, { platform = 'qq', full = false, secondPerson = false, ownerLabel = '主人',
   selfLabel = '她', excerptChars, replayCut } = {}) {
   const scope = record.scope;
@@ -2559,7 +2639,8 @@ function recordLine(record, { platform = 'qq', full = false, secondPerson = fals
     herSuffix = `（${selfLabel}认过${record.herNote ? `：${record.herNote}` : ''}）`;
   } else if (full) {
     // 完整卡（给管理员看的）标一下「还没认领」；插件的老评分不再出现在任何地方。
-    herSuffix = '（还没认领）';
+    const hold = judgmentHold(record);
+    herSuffix = hold === 'changed' ? '（原件有变，判断待核）' : hold ? '（判断待核）' : '（还没认领）';
   }
   const head = `- ${dateOnly(record.createdAt)} [${CLARITY_LABEL[record.clarity] ?? '清楚'}] `;
   if (excerptChars !== undefined) {
@@ -2637,9 +2718,7 @@ function visibleFor(card, platform, cfg, conversationKey = '', runtimeSharing = 
       const only = asArray(sharing.privateGroupIds).map(String);
       if (only.length && !only.includes(gid)) return false;
       const allowed = asArray(sharing.privateAllowedGroups).map(String);
-      if (allowed.length) return allowed.includes(gid);
-      // 白名单为空时：只有 allowAllWhenEmpty=true 才放行，避免配置写错变成“全放”。
-      return sharing.allowAllWhenEmpty === true;
+      return allowed.includes(gid);
     }
     return false;
   });
@@ -2960,6 +3039,7 @@ function renderCard(cardInput, options, observe) {
       const start = length + 1;
       length = start + row.text.length;
       observe?.shown(row, section.key, start, length);
+      if (options[REVIEW_SHOWN]) review?.shown?.(row);
       parts.push('\n', row.text);
     }
   }
@@ -2968,7 +3048,7 @@ function renderCard(cardInput, options, observe) {
 }
 
 const REVIEW_SHOWN = Symbol('review-shown');
-const PROMPT_LAYOUT = 8; // 无发送入口时只标本方。旧版缓存中的回复箭头不再作证。
+const PROMPT_LAYOUT = 10; // 旧缓存没有逐条核对缺失的判断，读取时须按现有来源重绘。
 const promptJudgments = dir => sourceVersion(judgmentPaths(dir).file, { digest: true });
 
 // 有撤回或真删时，后来补入的旧长版也可能改变同号短版的可见性。
@@ -2998,6 +3078,17 @@ function readPromptText(file) {
 // 只允许按顺序照抄原有文字和插入三种固定标记。不能如此复现或摘要不符时照常重绘。
 const excerptTokens = ['〔合并存疑，节选〕', '〔节选〕', '…'];
 const excerptPlans = new Map();
+
+// 同一轮私聊里把已显示位置交给短回忆。桥接只传一个空对象，不把原句、
+// 消息号或内部联系写进提示、持久层和回执。交错渲染的两轮不能串用。
+const ownerViews = new WeakMap();
+export function hotOwnerTurns(token, dir, key, text) {
+  const view = ownerViews.get(token);
+  if (!view || typeof text !== 'string' || !text || view.key !== key || view.dir !== dir ||
+      view.hash !== crypto.hash('sha256', text) ||
+      view.stamp !== sourceVersion(path.join(dir, 'memory-card.json')) || !view.isCurrent()) return null;
+  return new Set(view.turns);
+}
 
 function excerptPlan(base, rendered, isCurrent) {
   const pieces = [];
@@ -3038,7 +3129,9 @@ export function initiativeSourcesVersion(paths, configFile, cards) {
   try {
     const notes = soulNotesPaths(path.dirname(paths.dir));
     return JSON.stringify([paths.dir, sourceVersion(configFile, { digest: true }),
-      cards ? promptSourcesVersion(paths) : null,
+      // 卡片入口关闭时，手记依然会进入主动机会。日记、手记的读权限也可能
+      // 由主权账本、收件凭据和后来补齐的同源原件改变，不能只看三册的修改时间。
+      cards ? promptSourcesVersion(paths) : [promptVisibility(paths.dir), sourceVersion(paths.json)],
       ...[notes.beliefs, notes.relationship, notes.threads].map(file => sourceVersion(file, { digest: true })),
     ]);
   } catch { return null; }
@@ -3065,8 +3158,9 @@ export function readPromptCandidates(paths) {
  * 桥接和桌宠共用。先核对当前权限与生成时的权限。发生变化时只在内存中重绘当前会话，
  * 不改写维护者的文件。缺失会话、坏文件、半次更新或重绘中再发生变化都不给旧文。
  */
-export function readPromptBlock(paths, options = {}) {
-  return checkedPromptBlock(paths, options) ?? '';
+export function readPromptBlock(paths, options = {}, token) {
+  if (token) ownerViews.delete(token);
+  return checkedPromptBlock(paths, options, token) ?? '';
 }
 
 /** 离线复核不能把校验失败当成合法的空提示。仅比较调用者已有的文字，不回传实际块。 */
@@ -3074,7 +3168,7 @@ export function verifyPromptBlock(paths, options, expected) {
   return typeof expected === 'string' && checkedPromptBlock(paths, options) === expected;
 }
 
-function checkedPromptBlock(paths, { conversationKey = '', requireSession = false, ownerPrivateKey, maxChars } = {}) {
+function checkedPromptBlock(paths, { conversationKey = '', requireSession = false, requireCardMap = false, ownerPrivateKey, permittedGroups, maxChars } = {}, token) {
   if (maxChars !== undefined && (!Number.isSafeInteger(maxChars) || maxChars <= 0)) return null;
   const cap = maxChars ?? Infinity;
   const key = String(conversationKey ?? '').trim();
@@ -3098,7 +3192,7 @@ function checkedPromptBlock(paths, { conversationKey = '', requireSession = fals
     };
     // 一版没有生成参数，不能用旧块或全局正文代替已指定的会话。保留旧布局本地全局读取。
     if ((!map && !stamp) || map?.version === 1) {
-      if (key || judgments || version !== 'none|none|none') return null;
+      if (requireCardMap || key || judgments || version !== 'none|none|none') return null;
       return stable(readPromptText(paths.promptQq));
     }
     if (map?.version !== 2 || !map.render?.config || !map.render.runtimeSharing ||
@@ -3111,22 +3205,37 @@ function checkedPromptBlock(paths, { conversationKey = '', requireSession = fals
     const block = key ? map.blocks[key] : global.trim();
     const stamped = Object.hasOwn(map, 'promptHashes');
     if (stamped && map.promptHashes?.[key || 'global'] !== promptStamp(map, key, block)) return null;
-    const sharing = map.render.runtimeSharing;
+    const savedSharing = map.render.runtimeSharing;
+    // 当前名单可收窄旧投影，不能单凭新名单扩大以前的范围。离线核对未传本机
+    // 范围时复查当时的明确许可。显式 null 或空数组均关闭跨会话读取。
+    const sharing = permittedGroups === undefined ? savedSharing : {
+      ...savedSharing, privateAllowedGroups: asArray(savedSharing.privateAllowedGroups)
+        .filter((id) => asArray(permittedGroups).includes(String(id))),
+    };
     const changedOwner = key && ownerPrivateKey !== undefined && ownerPrivateKey !== sharing.ownerPrivateKey;
     const confirmedOwner = key.startsWith('private:') && key === ownerPrivateKey && key === sharing.ownerPrivateKey;
     const aligned = map.visibility === version && map.render.layout === PROMPT_LAYOUT && map.render.judgments === judgments;
     if (!confirmedOwner && aligned && stamped && !changedOwner && block.length <= cap) return stable(block);
 
     // 预算也是校验条件。重绘后的短版只有能逐字复现才可复用位置。
-    const canReuse = confirmedOwner && map.visibility === version;
+    const canReuse = confirmedOwner && aligned;
     const signature = () => crypto.hash('sha256', JSON.stringify([
-      dir, paths.json, paths.fullJsonl, paths.inbox, key, maxChars, version, judgments,
+      dir, paths.json, paths.fullJsonl, paths.inbox, key, maxChars, version, judgments, sharing.privateAllowedGroups,
       promptStamp(map, key, block), sourceVersion(paths.json, { digest: true }),
     ]));
+    const finish = (value, turns, isCurrent) => {
+      if (token && typeof token === 'object' && confirmedOwner && value && turns && isCurrent) {
+        ownerViews.set(token, { dir, key, hash: crypto.hash('sha256', value), stamp: sourceVersion(paths.json), turns, isCurrent });
+      }
+      return value;
+    };
     const request = canReuse ? signature() : '';
     if (request) {
       const prior = reuseExcerpt(block, request);
-      if (prior !== null) return request === signature() ? stable(prior) : null;
+      if (prior !== null) {
+        const plan = excerptPlans.get(request);
+        return request === signature() ? finish(stable(prior), plan.turns, plan.isCurrent) : null;
+      }
     }
 
     // 旧布局、无校验或超预算的二版只从热卡重绘。主人变化时双方都暂时不继承旧的额外读权。
@@ -3141,11 +3250,18 @@ function checkedPromptBlock(paths, { conversationKey = '', requireSession = fals
     const state = loadSovereigntyForMemoryDir(dir);
     if (state.warnings?.length || map.cardStamp !== cardStamp(paths.json)) return null;
     let proof;
+    const turns = [];
     const rendered = renderMemoryCard(card, {
       [REVIEW_SHOWN]: confirmedOwner ? selected => {
         const sources = selected.map(r => originalRows.get(r)).filter(Boolean);
         proof = inspectReplayEvidence(paths, sources, key);
-        return proof.ok ? { cutFor: row => proof.cutFor(originalRows.get(row)) } : null;
+        return proof.ok ? {
+          cutFor: row => proof.cutFor(originalRows.get(row)),
+          shown: row => {
+            const turn = shownOwnerTurn(row, originalRows.get(row.record));
+            if (turn) turns.push(turn);
+          },
+        } : null;
       } : null,
       config, platform: 'qq', maxChars: config.injectMaxChars.qq, totalChars: maxChars, conversationKey: key,
       runtimeSharing: changedOwner ? { ...sharing, ownerPrivateKey: '' } : sharing,
@@ -3159,10 +3275,10 @@ function checkedPromptBlock(paths, { conversationKey = '', requireSession = fals
       const plan = excerptPlan(block, value, proof.isCurrent);
       if (plan) {
         if (excerptPlans.size >= 6) excerptPlans.delete(excerptPlans.keys().next().value);
-        excerptPlans.set(request, plan);
+        excerptPlans.set(request, { ...plan, turns });
       }
     }
-    return value;
+    return finish(value, turns, proof?.ok && proof.isCurrent);
   } catch { return null; }
 }
 
@@ -3275,6 +3391,38 @@ export function saveOwnerNotification(paths, level, now, unchanged) {
   return true;
 }
 
+// 日备不带两份派生提示。整目录复制则可能带着另一份文件的标识。
+// 只在维护者队列中调用。沿用原排版、判断与可见性，只发布提示，原卡和收件进度不动。
+export function prepareColdMemoryPrompts(paths, config, runtimeSharing, current) {
+  if (!config.enabled || !current() || !fs.lstatSync(paths.dir, { throwIfNoEntry: false })?.isDirectory() ||
+      !fs.lstatSync(paths.json, { throwIfNoEntry: false })?.isFile()) return false;
+  const file = path.join(paths.dir, PROMPT_MAP);
+  const stamp = cardStamp(paths.json);
+  const prior = sourceVersion(file);
+  if (prior) {
+    const map = JSON.parse(readPromptText(file));
+    if (map?.version !== 2 || !map.cardStamp || map.cardStamp === stamp ||
+        map.render?.runtimeSharing?.ownerPrivateKey !== runtimeSharing.ownerPrivateKey) return false;
+  } else if (sourceVersion(paths.promptQq)) return false; // 只剩全局旧文，等完整维护
+  const sources = () => JSON.stringify([sourceVersion(paths.json), sourceVersion(paths.promptQq),
+    promptJudgments(paths.dir), promptVisibility(paths.dir)]);
+  const before = sources();
+  const unchanged = () => current() && stamp === cardStamp(paths.json) && before === sources();
+  const bytes = readVersionedFile(paths.json);
+  const card = readCardFile(paths.json, { backup: true, bytes });
+  if (!card.records.length) return false;
+  requireArchiveIfMarked(paths, card.records);
+  const outputs = new Map();
+  saveMemoryCardOutputs(paths, card, config, Date.now(), runtimeSharing, (name, text) => {
+    if (name === file || name === paths.promptQq) outputs.set(name, text);
+  });
+  if (outputs.size !== 2 || !unchanged()) return false;
+  // 先写表。中断时全局文件缺失或摘要不符，读者不会误认成无表的旧布局。
+  writeTextAtomic(file, outputs.get(file), () => prior === sourceVersion(file) && unchanged());
+  writeTextAtomic(paths.promptQq, outputs.get(paths.promptQq), () => readPromptText(file) === outputs.get(file) && unchanged());
+  return true;
+}
+
 /** 维护后写盘：json + 人看的 md + QQ 注入块。原子写，失败不覆盖旧文件。 */
 export function saveMemoryCardOutputs(paths, card, config = {}, now = Date.now(), runtimeSharing = {}, publish = writeTextAtomic) {
   const cfg = normalizeMemoryCardConfig(config);
@@ -3288,10 +3436,10 @@ export function saveMemoryCardOutputs(paths, card, config = {}, now = Date.now()
   dedupeDuplicateRecords(card);
   const sharing = { ...(cfg.sharing ?? {}), ...(runtimeSharing ?? {}) };
   fs.mkdirSync(paths.dir, { recursive: true });
-  const full = renderMemoryCard(card, { config: cfg, full: true, now });
-  // 直接保存也可能早于下一次维护。新日志只能给按它重算过的提示签名。
+  // 人看的卡片与会话必须认同一版。停用提示也照核，保全用的 JSON 不被展示视图覆盖。
   const hadJournal = hadJudgmentJournal(paths.dir);
-  const presentation = cfg.enabled ? promptJudgmentCard(card, paths.dir, { hadJournal }) : card;
+  const presentation = promptJudgmentCard(card, paths.dir, { hadJournal });
+  const full = renderMemoryCard(presentation, { config: cfg, full: true, now });
   const promptQq = !cfg.enabled ? '' : renderMemoryCard(presentation, { config: cfg, platform: 'qq', maxChars: cfg.injectMaxChars.qq, now, runtimeSharing });
   // 按当前会话分别渲染 QQ 记忆块：默认隔离，只有同一 circle 的群互看；私聊永不进群。
   const keys = cfg.enabled ? memoryPromptKeys(card, cfg, runtimeSharing) : new Set();
@@ -3313,7 +3461,6 @@ export function saveMemoryCardOutputs(paths, card, config = {}, now = Date.now()
       ownerPrivateKey: keys.has(ownerKey) ? ownerKey : '',
       privateAllowedGroups: groupKeys(sharing.privateAllowedGroups),
       privateDeniedGroups: groupKeys(sharing.privateDeniedGroups),
-      allowAllWhenEmpty: !asArray(sharing.privateAllowedGroups).length && sharing.allowAllWhenEmpty === true,
     },
   };
   if (visibility !== promptVisibility(paths.dir) || judgments !== promptJudgments(paths.dir)) {
@@ -3334,11 +3481,12 @@ export function saveMemoryCardOutputs(paths, card, config = {}, now = Date.now()
   };
 }
 
-function writeTextAtomic(file, text) {
+function writeTextAtomic(file, text, current) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   try {
     fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 });
+    if (current && !current()) throw Object.assign(new Error('提示发布依据已变化'), { code: 'MEMORY_VISIBILITY_UNAVAILABLE' });
     fs.renameSync(tmp, file);
   } catch (error) {
     try { fs.unlinkSync(tmp); } catch {}
@@ -3601,7 +3749,10 @@ function sanitizeInboxMedia(media) {
 }
 
 /** 桥接进程调用：把一条 QQ/桌宠事件追加到 inbox（满上限先归档并核验，失败保留两份收件箱）。 */
-export function appendMemoryInboxEvent(paths, event = {}, { maxBytes = 1024 * 1024, maxChars = 4000, onArchiveDeferred } = {}) {
+// 选择 reportReplay 时，'replay_unconfirmed' 只说明见过同一原件，不能按真值认收。
+// 旧调用方遇到相同故障仍返回 false。只有 true 或 'already_recorded' 才确认。
+export function appendMemoryInboxEvent(paths, event = {}, { maxBytes = 1024 * 1024, maxChars = 4000, onArchiveDeferred,
+  checkReplay = false, preserveLetter = false, reportReplay = false } = {}) {
   try {
     assertNoCoTKeys(event, 'memory-inbox');
     if (event.purged) return false;
@@ -3612,7 +3763,23 @@ export function appendMemoryInboxEvent(paths, event = {}, { maxBytes = 1024 * 10
       ? event.eventKind
       : 'message';
     const cleaned = cleanMemoryText(event.text, 'qq');
-    const text = boundedMemoryText(cleaned, maxChars);
+    if (Object.hasOwn(event, 'letter_hash')) {
+      event = { ...event };
+      delete event.letter_hash;
+    }
+    // 只扩展已核账号的主人纯文字来信。保留原有脱敏，不改变通用写者、热卡和原迹的预算。
+    const incomplete = ['textTruncated', 'plainTruncated', 'truncationUnknown'].some(k =>
+      Object.hasOwn(event, k) && event[k] !== false);
+    // 保存收到的字和证明来信完整是两件事。网关缺段仍保留缺口，不签发完整长信的校验值。
+    const keepBody = preserveLetter === true && maxChars === 4000 && cleaned.length > 4000 &&
+      cleaned.length <= PRIVATE_LETTER_LIMIT && event.platform === 'qq' && event.kind === 'private' &&
+      event.private === true && event.isOwner === true && !event.isSelf && accountScopeOf(event) &&
+      privateMessageId(event.messageId) && /^[1-9]\d*$/.test(String(event.senderId)) &&
+      event.conversationKey === 'private:' + event.senderId && eventKind === 'message' && !event.media &&
+      !event.original_text_hash && !event.segmentOrder && !event.segmentOrderIncomplete &&
+      !event.replyIncomplete && !event.qqSend && !event.groupName && !event.groupId &&
+      !restrictedInboxMessage(event);
+    const text = keepBody ? cleaned : boundedMemoryText(cleaned, maxChars);
     if (eventKind === 'message' && (!text || text.startsWith('/'))) return false;
     if (eventKind !== 'message' && !text && !recalledId && !event.media) return false;
     const record = {
@@ -3631,6 +3798,8 @@ export function appendMemoryInboxEvent(paths, event = {}, { maxBytes = 1024 * 10
       direct: event.direct === true,
       quoteSelf: event.quoteSelf === true,
       text,
+      ...(incomplete && { truncationUnknown: true }),
+      ...(keepBody && !incomplete && { letter_hash: letterHash(text) }),
       ...(text !== cleaned && { original_text_hash: computeTextHash(cleaned) }),
     };
     // 两种时间各有用途。at 仍是本机入箱时间，平台给出的整秒只随原件保留。
@@ -3656,17 +3825,25 @@ export function appendMemoryInboxEvent(paths, event = {}, { maxBytes = 1024 * 10
       record.qqSend = { via: event.qqSend.via, replayed: event.qqSend.replayed };
     }
     if (recalledId) record.recalledMessageId = recalledId;
+    if (eventKind === 'recall' && recalledId && recalledAt && validRecallSide(event.recallSide)) {
+      record.recallSide = event.recallSide;
+    }
     if (recalledAt) record.recalledAt = iso(timeOf(recalledAt, Date.now()));
     if (typeof event.recalledTextHash === 'string' && /^sha256:[0-9a-f]{64}$/.test(event.recalledTextHash)) {
       record.recalledTextHash = event.recalledTextHash;
     }
     const cleanMedia = sanitizeInboxMedia(event.media);
     if (cleanMedia) record.media = cleanMedia;
+    const positionKnown = !incomplete && !record.recalled && !recalledId && !record.original_text_hash && text === event.text;
+    Object.assign(record, segmentView({ segmentOrder:event.segmentOrder, segmentOrderIncomplete:event.segmentOrderIncomplete,
+      segmentEnds:event.segmentEnds, text }, positionKnown ? text : null));
     try {
-      appendInboxRecord(paths, record, { maxBytes, onArchiveDeferred });
+      const result = appendInboxRecord(paths, record, { maxBytes, onArchiveDeferred, checkReplay });
+      if (result === 'already_recorded') return result;
       return true;
-    } catch {
+    } catch (error) {
       console.warn('[memory-inbox] 新消息未能确认写入，请核对存储权限、可用空间和 Node 内置 SQLite 支持。');
+      if (reportReplay === true && error?.replayPending === true) return 'replay_unconfirmed';
       return false;
     }
   } catch {

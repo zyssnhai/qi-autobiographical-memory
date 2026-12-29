@@ -378,7 +378,7 @@ export function speechScanner(parts, features) {
   // Like sharedScan, bound temporary postings independent of archive
   // length. Once full, keep possibly needed originals instead of guessing.
   const seen = [], pages = [];
-  let count = 0, index = 0, first, strong;
+  let count = 0, index = 0, first, strong, outside;
   function accept(t) {
     if (!t) return;
     if (t.last === index) { t.tf++; return; }
@@ -409,13 +409,16 @@ export function speechScanner(parts, features) {
         (chars.get(start).next ??= new Map()).set(b.codePointAt(0), term);
       }
     }
-    return text => {
+    return (text, start = 0, end = text.length) => {
       let last, length = 0;
-      for (let i = 0; i < text.length; i++, length++) {
+      for (let i = start; i < end; i++, length++) {
         const point = text.codePointAt(i);
         if (point > 65535) i++;
         const current = chars.get(point);
-        if (!explore && current) accept(current);
+        if (!explore && current) {
+          if (i >= width) outside = true;
+          accept(current);
+        }
         if (last?.next) accept(last.next.get(point));
         last = current;
       }
@@ -426,19 +429,80 @@ export function speechScanner(parts, features) {
   const needWords = explore && terms.some(t => t.token[0] === ':');
   const match = token => accept(groups[0].get(token));
   const day = token => accept(groups[1].get(token));
-  // A sufficient scoring signature for repeated short speech. Equal
+  // A single question may inspect a million short rows. Classify each BMP
+  // code unit once in this scanner. Use the original grammar (runs of
+  // continuous script, other letters/marks, or numbers). Supplementary
+  // characters, dates and queries themselves use the generic scanner.
+  const hasWords = terms.some(t => t.token[0] === 'w');
+  const classes = new Uint8Array(65536);
+  const character = new RegExp(characters.source, 'u');
+  function ordinarySize(text) {
+    const s = text.normalize('NFKC').toLowerCase();
+    if (/[\ud800-\udfff]/.test(s)) {
+      outside = true;
+      return scan(text, match, false, ordinaryChars);
+    }
+    let size = 0, start = 0, previous = 0;
+    for (let i = 0; i <= s.length; i++) {
+      const code = i === s.length ? 0 : s.charCodeAt(i);
+      let kind = i === s.length ? 0 : classes[code];
+      if (!kind && i < s.length) {
+        const c = s[i], numeric = /^\p{N}$/u.test(c);
+        kind = classes[code] = continuous.test(c) ? (numeric ? 5 : 1) : !character.test(c) ? 4 : numeric ? 3 : 2;
+      }
+      // E.g. 〇 starts a Han run, but 3〇 is one numeric segment:
+      // the preceding numeric run consumes it before the next match.
+      if (kind === 5) kind = previous === 3 ? 3 : 1;
+      if (kind === previous) continue;
+      if (previous === 1) size += ordinaryChars(s, start, i);
+      else if (previous === 3 && !hasWords) size++;
+      else if (previous === 3 || (previous === 2 && i - start >= 2)) {
+        const word = s.slice(start, i);
+        if (!framing.has(word)) {
+          if (hasWords) match('w' + key(word));
+          size++;
+        }
+      }
+      previous = kind;
+      start = i;
+    }
+    return size;
+  }
+
+  // A sufficient scoring signature for repeated speech. Equal
   // signatures have identical local contributions for EVERY authorized
   // population. Require a definite result regardless of df, and keep
   // term insertion order for the exact floating-point accumulation order.
-  const shapes = new Map();
+  const shapes = new Map(), recent = new Array(256);
   let shaped = 0;
   const single = parts.length === 1 && !checks.length;
   function signature(row, item) {
     if (!single || item.size > 65535 || seen.length > 32 || terms.length > 65536) return;
     if (explore) {
       if (!parts[0].cues.every(word => row.text.includes(word))) return;
-    } else if (item.size > width || !seen.some(t => t.core && t.token[0] !== 'u')) return;
+    } else {
+      // A BMP-only unbroken-script query may also match a long row if
+      // every match falls inside the first window. Normalized code-unit
+      // position upper-bounds the token position. No term expires while
+      // passage() sums them in insertion order, exactly as for short rows.
+      if (item.size > width && outside) return;
+      if (!seen.some(t => t.core && t.token[0] !== 'u')) return;
+    }
     const flags = explore ? 0 : (row.isSelf ? 1 : 0) + (question(row.text) ? 2 : 0);
+    // Frequent patterns differ only by a number or a name outside the
+    // query. Check term identities, order and frequencies before reusing
+    // a signature; a cache miss just takes the normal path.
+    const slot = (item.size * 4 + flags) & 255;
+    const last = recent[slot];
+    if (last && last.size === item.size && last.flags === flags && last.list.length === seen.length) {
+      let i = 0;
+      while (i < seen.length && seen[i] === last.list[i] && seen[i].tf === last.tf[i]) i++;
+      if (i === seen.length) {
+        item.shape = last.shape;
+        shaped++;
+        return;
+      }
+    }
     let key = String.fromCharCode(item.size, flags);
     for (const t of seen) {
       if (t.tf > 65535) return;
@@ -449,19 +513,24 @@ export function speechScanner(parts, features) {
       shape = { id: shapes.size + 1, tokens: seen.map(t => t.token) };
       shapes.set(key, shape);
     }
-    if (shape) { item.shape = shape; shaped++; }
+    if (shape) {
+      if (!last) recent[slot] = { size: item.size, flags, shape, list: seen.slice(), tf: seen.map(t => t.tf) };
+      item.shape = shape;
+      shaped++;
+    }
   }
 
   function measure(row, item) {
     index++;
     seen.length = 0;
     first = strong = 0;
+    outside = hasWords || !!calendar;
     const eligible = item.mask;
     if (explore) {
       item.size = features(row.text, match, ordinaryChars, needWords);
       if (first === required) strong = 1;
     } else {
-      item.size = (eligible & plain) ? scan(row.text, match, false, ordinaryChars) : 0;
+      item.size = (eligible & plain) ? ordinarySize(row.text) : 0;
       item.daySize = (eligible & calendar) ? scan(row.text, day, true, datedChars) : 0;
       for (const { bit, look } of checks) {
         if ((eligible & bit) && !(strong & bit) && look.observe(row, false).length) strong |= bit;
@@ -770,8 +839,12 @@ export function revisit(candidates, cue, favor, checks, offset, limit, shared, o
   neighborhoods(groups, docs, needReplies);
   const leads = [];
   const combined = new Map();
+  let contextHits = 0;
   for (const item of docs) {
     const { r } = item;
+    // These are proven direct hits outside the requested window. Still
+    // count them and keep them available as neighbors and reply targets.
+    if (omitted?.contextOnly?.has(r.id)) { contextHits++; continue; }
     const body = material(item);
     const terms = body?.terms;
     item.direct = !!terms;
@@ -830,5 +903,5 @@ export function revisit(candidates, cue, favor, checks, offset, limit, shared, o
       terms: terms ? [...terms.keys()].map(t => query.get(t).spelling).sort() : [],
       neighbors: neighbors.sort((a, b) => cmp(a.id, b.id)) };
   });
-  return { ranked, inspection: look?.summary, total: leads.length, ...(across && { across: alternate }) };
+  return { ranked, inspection: look?.summary, total: leads.length + contextHits, ...(across && { across: alternate }) };
 }

@@ -18,6 +18,12 @@ export function accountScopeOf(row) {
   return valid(value) ? value : '';
 }
 
+// 旧档案有多种拼法。留空的旧证据仍须由调用方判断能否使用，
+// 这里仅核验每一个实际出现的标签，不让优先读取的那一个掩盖冲突。
+export function accountTagsAgree(row, account = accountScopeOf(row)) {
+  return [row?.qqScope, row?.qq_scope, row?.payload?.qq_scope].every(v => v === undefined || v === account);
+}
+
 function check(part, data) {
   if (!object(data) || Object.hasOwn(data, 'qqScope') ||
       !object(data[part === 'sessions' ? 'sessions' : 'conversations'])) throw new Error('账号快照结构无效');
@@ -28,7 +34,7 @@ export function createAccountStore() {
   const parked = { sessions: new Map(), social: new Map() };
   const staged = new Set();
   let original = '', last = '', active = '';
-  let blocked = false;
+  let blocked = false, consistent = true;
 
   function stage(part, raw) {
     if (!object(raw)) throw new Error('状态文件不是对象');
@@ -63,6 +69,7 @@ export function createAccountStore() {
       }
     }
     parked[part] = bank;
+    if (staged.has(part) || (last && last !== scope.active)) consistent = false;
     staged.add(part);
     original = scope.original;
     last = scope.active;
@@ -70,7 +77,7 @@ export function createAccountStore() {
   }
 
   // 首次升级只有未标记的旧文件时原地接管。若只完成了一份文件的升级，另一份沿用已知归属。
-  function select(id, snapshot) {
+  function select(id, snapshot, onParkSocial) {
     const key = accountKey(id);
     if (!key || blocked) throw new Error('无法确认账号归属');
     if (key === active) return null;
@@ -79,7 +86,11 @@ export function createAccountStore() {
     if (changed) {
       const live = snapshot();
       for (const part of parts) {
-        if (!staged.has(part)) parked[part].set(previous, copy(live[part]));
+        if (staged.has(part)) continue;
+        const saved = copy(live[part]);
+        // 已挂载窗口才有本进程的在途请求。只交原账号本次停放的快照。
+        if (part === 'social' && active) onParkSocial?.(saved);
+        parked[part].set(previous, saved);
       }
     }
     original ||= key;
@@ -117,6 +128,10 @@ export function createAccountStore() {
           if (st?.agentToken) remember(key, st.agentToken, id);
         }
       }
+    },
+    // 两份旧快照必须各到一次并指向同一账号。这仅用于选首连配置，不能拿来放行读写。
+    matchesStartup(id) {
+      return !active && !blocked && consistent && staged.size === parts.length && last === accountKey(id);
     },
     get active() { return active; },
     get original() { return original; },

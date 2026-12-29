@@ -29,27 +29,27 @@ import crypto from 'node:crypto';
 import { cueWeight, relatedTo } from './memory-associate.js';
 import {
   hadJudgmentJournal, hasConflictMark, hasHerJudgment, hotJudgmentHistory, inspectJudgments, judgmentFields, pendingLine, reviewSourceKey,
-  judgmentReview, judgmentReviewKey, legacyViewMatches, multiLineSpeech, PASSAGE_NOTE, withoutJudgment,
+  judgmentApplies, judgmentReview, judgmentReviewKey, legacyViewMatches, multiLineSpeech, PASSAGE_NOTE, withoutJudgment,
 } from './memory-judgments.js';
 import { analysisRow, analysisIndexPath, analysisIndexCount, judgmentsWatermark, readAnalysisIndexMeta, rebuildAnalysisIndex, searchAnalyses } from './memory-analysis-index.js';
 import {
   COLD_SCORE_FACTOR, DEFAULT_VISIBILITY_CONTEXT, createVisibilityGate, promptReaderKey, searchVisibilityContext, isCold, isRecalled, resolveSovereignty, sameArchiveTurn, sovereigntyVersion, visibilityFingerprint, visibilityStateCurrent,
 } from './memory-sovereignty.js';
 import { foldQuery } from './memory-query-index.js';
-import { ambiguousMemoryIds, archiveQuery, continuedTurn, reflectionReader } from './memory-archive-query.js';
+import { ambiguousMemoryIds, anchoredContinuation, archiveQuery, continuedTurn, otherTurnCandidate, reflectedPosition, reflectionReader, verifiedContinuation } from './memory-archive-query.js';
 import { selectExcerpt } from './autobiography/excerpt.mjs';
-import { cardSourceKey, compareCardSource, sourceFits } from './autobiography/source.mjs';
+import { cardSourceKey, compareCardSource } from './autobiography/source.mjs';
 import { buildViewChain, foldViewChain, formatViewEvolution, formatRecordedView, selectRecordedView, recordedRangePage } from './memory-view-chain.js';
 import { originalGap } from './memory-archive-proof.js';
 import { GISTS_FILE, INFERRED_FILL_MARK, drillDownGist, visibleGistBodies, gistsReferencing, readGists,
   memoryDay as dayOf, traceExcerpt, quotedEvidence, boundedSearchText } from './memory-gist.js';
-import { archiveSource, visitBoundArchive, sourceRelation, traceIndex, traceSource, sourceVersion, sourceVisibility, turnReader } from './memory-source-cache.js';
+import { archiveSource, cardOwnerTurn, visitBoundArchive, sourceRelation, traceIndex, traceSource, sourceVersion, sourceVisibility, turnReader } from './memory-source-cache.js';
 import { cardSendLabel, QQ_ORIGIN, reservedSideName } from './memory-tape-fields.js';
-import { mapLegacyArchiveRecord, readMemoryLines, readVersionedFile, recordBodyText, hearsayAttribution, qqReplyOrderUnknown, isCollectedMemory } from './memory-trace.js';
+import { characterSourceStamp, deepTraceCode, mapLegacyArchiveRecord, readMemoryLines, readVersionedFile, recordBodyText, hearsayAttribution, qqReplyOrderUnknown, isCollectedMemory } from './memory-trace.js';
 import { CONFLICT_BUFFER_FILE, conflictPair, hearsayPrefix, matchesReceipt, pendingConflictsFor, readConflicts } from './memory-conflict-buffer.js';
 import { classifyWorkingSelfMode } from './memory-working-self.js';
 import { affectTags, fadedSalience, moodCongruence } from './memory-phenomenology.js';
-import { CONFIRMED_FACT_SOURCES, visibleFactLines } from './memory-facts.js';
+import { CONFIRMED_FACT_SOURCES, readFactsChecked, visibleFactLines, wholeFactLines } from './memory-facts.js';
 import { factSourceFilters } from './memory-vector-gate.js';
 import { CHAPTERS_FILE, activeChapters, chapterForDay } from './memory-chapters.js';
 import { EXTENDED_FILE, matchExtendedRefs } from './memory-extended.js';
@@ -284,6 +284,8 @@ const excerptVersions = new WeakMap();
 // The presenter can bind a rendered item to its exact source. Neither the
 // source itself nor its digest travels in hits, JSON or model-facing text.
 const hitSources = new WeakMap();
+const ownerTurns = new WeakMap();
+export function hitOwnerTurn(hit) { return ownerTurns.get(hit); }
 export function hitSourceKey(hit) { return hitSources.get(hit); }
 export function cardVersion(hit, field) {
   return excerptVersions.get(hit)?.[field] ?? hit[field];
@@ -337,6 +339,9 @@ function withExcerpts(hit, row, query, tokens, hotText) {
   if (!hit.unsealed && (row.source === 'qq-owner' || row.source === 'qq-self')) {
     const key = cardSourceKey(row);
     if (key) hitSources.set(hit, key);
+    const turn = !hit.textExcerpt && !hit.replyExcerpt && hit.text === row.text &&
+      (!row.botReply || hit.reply === row.botReply) && cardOwnerTurn(row);
+    if (turn) ownerTurns.set(hit, turn);
   }
   return hit;
 }
@@ -771,7 +776,7 @@ function historyMap(list) {
 function viewsForCard(row, history) {
   const series = history?.get(row.id);
   if (!series?.length) return [];
-  const cut = series.findLastIndex(j => !sourceFits(row, j));
+  const cut = series.findLastIndex(j => !judgmentApplies(row, j));
   return cut === -1 ? series : series.slice(cut + 1);
 }
 
@@ -799,7 +804,7 @@ export function readJudgmentReview(memoryDir, id) {
   return readViewSnapshot(memoryDir, id, null, DEFAULT_VISIBILITY_CONTEXT, null, true);
 }
 
-function prepareReview(dir, row, chain, previous, current) {
+function prepareReview(dir, row, chain, previous, current, generation) {
   const latest = chain.latest;
   const display = pendingLine(row, { withReply: false });
   const source = reviewSourceKey(row);
@@ -810,7 +815,8 @@ function prepareReview(dir, row, chain, previous, current) {
   if (!display || prior.startsWith('篇幅不足')) return null;
   const origin = path.resolve(dir);
   const token = 'jr1.' + crypto.createHash('sha256').update(JSON.stringify([
-    origin, source, display, previous ?? null, chain.timeline,
+    origin, source, display, previous ?? null, chain.timeline, ...(generation ? [generation] : []),
+    ...(row.replyInterrupted ? ['turn-closed'] : []),
   ])).digest('hex');
   const text = [
     '当前卡片预览，仅供认领前核对。节选可能缺少后半句，先核清原话。',
@@ -831,13 +837,41 @@ function prepareReview(dir, row, chain, previous, current) {
   });
 }
 
-function readViewSnapshot(memoryDir, id, at, context, rangeOptions, forReview = false) {
+// 查询码从本人主动翻到的深思取得。拒绝时不透露是否有该条、来历或后来改过几次。
+// 不给间接引用解封权限。只要任一端另有收起或撤回，回看须等本人处理原件。
+const reflectedCodes = new WeakMap();
+export function readReflectedView(dir, code, context = DEFAULT_VISIBILITY_CONTEXT) {
+  if (!dir || typeof code !== 'string' || !/^rv1\.[a-f0-9]{32}$/.test(code) ||
+      context?.channel !== 'internal' || context.origin !== 'her_explicit_unseal') return null;
+  try {
+    const file = path.join(dir, 'traces.jsonl'), source = traceSource(file);
+    if (!source || source.incomplete) return null;
+    let byCode = reflectedCodes.get(source);
+    if (!byCode) {
+      byCode = new Map();
+      for (const record of source.rows) {
+        if (!record.provenance?.judgment_version) continue;
+        const token = deepTraceCode(dir, record);
+        if (token) byCode.set(token, byCode.has(token) ? null : record);
+      }
+      reflectedCodes.set(source, byCode);
+    }
+    const record = byCode.get(code);
+    if (!record || traceIndex(file).get(record.trace_id) !== record) return null;
+    return readViewSnapshot(dir, record.provenance.judgment_source.id, null,
+      DEFAULT_VISIBILITY_CONTEXT, null, false, { record, file, source });
+  } catch { return null; }
+}
+
+function readViewSnapshot(memoryDir, id, at, context, rangeOptions, forReview = false, reflection = null) {
+  const deep = reflection?.record;
   if (!memoryDir || typeof id !== 'string' || !MEMORY_ID_RE.test(id)) return null;
   const cardFile = path.join(memoryDir, 'memory-card.json');
   const archiveFile = path.join(memoryDir, 'memory-card-full.jsonl');
   const versions = () => [
     sourceVersion(cardFile, { digest: true }), sourceVersion(archiveFile, { digest: true }),
     judgmentsWatermark(memoryDir), sovereigntyVersion(memoryDir),
+    characterSourceStamp(path.dirname(memoryDir)),
   ];
   try {
     const before = versions();
@@ -866,8 +900,7 @@ function readViewSnapshot(memoryDir, id, at, context, rangeOptions, forReview = 
     if (duplicate || !row || typeof row.text !== 'string' || !row.text.trim()) return null;
     let unsealed = false, denied = false, other = false;
     const review = item => {
-      if (item && item.id !== id && item.createdAt === row.createdAt && item?.speaker === row.speaker
-        && item?.source === row.source && item?.conversationKey === row.conversationKey) other = true;
+      if (otherTurnCandidate(row, item)) other = true;
       if (item?.id !== id && !sameArchiveTurn(row, item)) return;
       if (!gate.isVisible(item, context) || (forReview && (item.sensitive || item.manual || item.firstMet || isCollectedMemory(item)))) denied = true;
       if (!gate.isVisible(item, DEFAULT_VISIBILITY_CONTEXT)) unsealed = true;
@@ -879,7 +912,8 @@ function readViewSnapshot(memoryDir, id, at, context, rangeOptions, forReview = 
     })) return null;
     if (denied || duplicate) return null;
     const extended = active.length && saved && originalGap(row, saved);
-    if (extended && (other || extended !== 'content' || !continuedTurn(row, saved))) return null;
+    const referenced = extended && !continuedTurn(row, saved);
+    if (extended && (other || extended !== 'content' || (referenced && !verifiedContinuation(row, saved)))) return null;
     const j = inspectJudgments(memoryDir, { history: true, verifyTarget: id, expectedContent: before[2], onlyTarget: true,
       ...(forReview && { references: true, checkAlias: String(row.sourceId ?? '').trim() }),
     });
@@ -887,19 +921,33 @@ function readViewSnapshot(memoryDir, id, at, context, rangeOptions, forReview = 
     const chain = buildViewChain(id, j.history);
     // 真删的空位不能悄悄重编号。涉及转述的裁决只在双原迹均可核对的专用路径展示。
     if (chain.timeline.some(hasConflictMark)) return null;
+    // 只核实新开放的逐句续写。两份文件彼此相符，仍需与写判断时的独立凭据相符。
+    if (referenced && !anchoredContinuation(row, saved, chain.timeline)) return null;
+    if (deep) {
+      if (unsealed || !gate.isVisible(deep, { channel: 'internal', origin: 'system' })) return null;
+      at = reflectedPosition(deep, row, saved, other, chain.timeline);
+      if (!at) return null;
+    }
     if (forReview) {
       if (unsealed || (!chain.latest && (hasHerJudgment(row) || hasHerJudgment(saved) || j.aliasSeen ||
         (!j.anyRow && hadJudgmentJournal(memoryDir))))) return null;
-      const current = () => versions().every((v, i) => v === before[i]) &&
-        visibilityStateCurrent(state, memoryDir) && (!!j.anyRow || !hadJudgmentJournal(memoryDir));
-      const result = prepareReview(memoryDir, row, chain, j.refs.get(id), current);
+      const current = () => {
+        try {
+          return versions().every((v, i) => v === before[i]) && visibilityStateCurrent(state, memoryDir) &&
+            (!!j.anyRow || !hadJudgmentJournal(memoryDir));
+        } catch { return false; }
+      };
+      const result = prepareReview(memoryDir, row, chain, j.refs.get(id), current, before[4]);
       return result && current() ? result : null;
     }
     const result = rangeOptions ? recordedRangePage(chain, at, {
       ...rangeOptions, unsealed,
-      binding: [path.resolve(memoryDir), id, context.channel, context.origin, before[0], before[1], before[3]],
+      binding: [path.resolve(memoryDir), id, context.channel, context.origin, before[0], before[1], before[3], before[4]],
     }) : selectRecordedView(chain, at);
-    if (!result || versions().some((v, i) => v !== before[i]) || !visibilityStateCurrent(state, memoryDir)) return null;
+    // 原迹也要重读，但不能在最后一次读权核对之后再查文件。
+    // 这里检测可见变化，不提供多个文件的原子快照。
+    if (!result || (reflection && traceSource(reflection.file) !== reflection.source) ||
+        versions().some((v, i) => v !== before[i]) || !visibilityStateCurrent(state, memoryDir)) return null;
     return rangeOptions ? result : { view: result, unsealed };
   } catch {
     return null;
@@ -1021,7 +1069,7 @@ export function searchMemories({
   // A full-archive row may share the hot card id while its actual words
   // differ. Recheck the row used for this particular score and display.
   const withheld = (row, history = judgmentHistory) => review?.withheld(row.id, row) ||
-    !sourceFits(row, history?.get(row.id)?.at(-1));
+    !judgmentApplies(row, history?.get(row.id)?.at(-1));
   const hiddenTwins = archive?.hiddenTwins ?? ambiguousMemoryIds(hotRows);
   const visibleCardRecords = Array.isArray(card?.records) ? gate.filterVisibleRecords(
     hiddenTwins.size ? hotRows.filter((row) => !hiddenTwins.has(row.id)) : hotRows, context,
@@ -1192,7 +1240,7 @@ export function searchMemories({
   if (sources.includes('facts') && memoryDir) {
     const factsFile = path.join(String(memoryDir), 'facts.md');
     try {
-      const facts = fs.readFileSync(factsFile, 'utf8');
+      const facts = readFactsChecked(memoryDir);
       if (facts.trim()) {
         out.sourceCounts.facts = facts.length;
         // 2026-12-06（G10 动态检查抓到的）：事实层摘录也要过闸；转述 / 推断标上「未核实」，和注入块一致
@@ -1204,12 +1252,19 @@ export function searchMemories({
           vis = factSourceFilters(memoryDir, context, gate, hotRows);
         } catch { vis = [{ failed: true, state: {} }]; }
         if (vis.some((v) => v?.failed)) out.unreadable.push({ source: 'facts', reason: '事实出处核对不完整，已略去相关内容' });
-        out.factsExcerpt = [...visibleFactLines(facts, vis, context)]
-          .filter(({ line }) => tokens.some((token) => lexical(line).includes(token)))
-          .map(({ line, entry }) => (entry && !CONFIRMED_FACT_SOURCES.includes(entry.source_type) ? `- （未核实）${entry.text}` : line))
-          .slice(0, 6)
-          .join('\n')
-          .slice(0, 600);
+        let excerpt = '';
+        let count = 0;
+        for (const { display, entry } of visibleFactLines(facts, vis, context)) {
+          // 日期标明是记入时间。不要把内部来源号当查询词或当作她亲口说过的话。
+          const date = entry?.at ? '（记于' + entry.at + '）' : '';
+          const readable = lexical(display + date);
+          if (!tokens.some((token) => readable.includes(token))) continue;
+          const shown = entry && !CONFIRMED_FACT_SOURCES.includes(entry.source_type)
+            ? '- （未核实）' + entry.text : display;
+          excerpt += (count ? '\n' : '') + shown + date;
+          if (++count > 6 || excerpt.length > 600) break;
+        }
+        out.factsExcerpt = wholeFactLines(excerpt, 600, 6);
       }
     } catch (error) {
       if (fs.existsSync(factsFile)) {
@@ -1497,7 +1552,7 @@ function extendedLines(list) {
 
 function driftLinesOf(drift) {
   if (!Array.isArray(drift) || !drift.length) return [];
-  return ['【隐约联想到】', ...drift.map((d) => `- ${d.date} ${describedTrace(d)}`)];
+  return ['【间接的线索】', ...drift.map((d) => `- ${d.date} ${describedTrace(d)}`)];
 }
 
 /** 【回溯原迹】段（Step 4）：梗概穿透 + 热卡没覆盖的原迹；推演补全、断链、转述都显式标出来。 */
@@ -1531,10 +1586,11 @@ function describedTrace(t) {
 }
 
 function traceLine(t) {
+  // 内在记录只表明曾这样记下。亲历对话也不能证明所述之事发生过。
   const conflict = t.conflict
     ? (t.conflict.role === 'incoming' ? '（可能与一份原件对不上，没替换任何东西。先核对是不是同一件事）'
-      : ['first_hand_dialogue', 'first_hand_internal'].includes(t.source_type)
-        ? '（这条是你亲历的。一条转述可能和它对不上，尚待核对）' : '（一条转述可能和它对不上，尚待核对）')
+      : t.source_type === 'first_hand_dialogue'
+        ? '（这条是你亲历的对话。转述可能和它对不上，尚待核对）' : '（一条转述可能和它对不上，尚待核对）')
     : '';
   return '- ' + t.date + ' ' + describedTrace(t) + conflict + (t.epistemic_degraded ? '（⚠ 校验没过）' : '');
 }
@@ -1611,13 +1667,16 @@ export function renderSearchBlock(result, { maxChars = 1600 } = {}) {
   if (result.error) return `没查成：${result.error}`;
   const missing = unreadableNote(result);
   const lines = [];
-  if (result.factsExcerpt) {
-    lines.push('【事实层里对得上的】', result.factsExcerpt, '');
-  }
+  const title = '【事实层里对得上的】';
+  const facts = result.factsExcerpt ? wholeFactLines(result.factsExcerpt, maxChars - title.length - 3) : '';
+  if (result.factsExcerpt && !facts) return boundedSearchText('事实层有相关记录，篇幅不足。', maxChars);
+  if (facts) lines.push(title, facts, '');
   if (!result.hits.length) {
     const scanned = result.scanned ? `翻过 ${result.scanned} 条` : '';
     // 有块没读到时，不能把「没找到」说成「没发生过」——覆盖不全时明说。
-    const miss = MEMORY_ID_RE.test(result.query)
+    const miss = facts
+      ? '以上来自事实层，未另列情景原话。' + missing
+      : MEMORY_ID_RE.test(result.query)
       ? '按这个编号没核到唯一的可见原件。不能据此认定没发生过。' + (missing ? '这次还有未能读取的来源。' : '')
       : missing
       ? `${scanned ? `${scanned}，` : ''}在这些读到的记录里没有对得上的。\n注意：${missing}这个「没找到」只覆盖读到的部分，不等于没发生过——换个词再试一次，或者过一会儿再查。`
@@ -1629,7 +1688,7 @@ export function renderSearchBlock(result, { maxChars = 1600 } = {}) {
     // 两段式钻取找到的原迹（Step 4）：热卡没命中不代表 L1 / L2 里也没有
     const recalled = recallLines(result.recall);
     const recallText = recalled.length ? `\n\n${recalled.join('\n')}` : '';
-    // 她的词典 / 隐约联想到（Step 5）
+    // 她的词典 / 间接的线索（Step 5）
     const conceptLines = renderConceptLines(result.concepts);
     const conceptText = conceptLines.length ? `${conceptLines.join('\n')}\n\n` : '';
     const driftLines = driftLinesOf(result.drift);
@@ -1638,7 +1697,7 @@ export function renderSearchBlock(result, { maxChars = 1600 } = {}) {
     const extText = extLines.length ? `\n\n${extLines.join('\n')}` : '';
     // 情景记忆没命中，不代表事实层里也没有——别把已经查到的内容吞掉。
     const body = `${conceptText}${recalled.length && !understood ? `${recalled.join('\n')}` : `${miss}${understood}${recallText}`}${extText}${driftText}`;
-    return boundedSearchText(result.factsExcerpt ? `【事实层里对得上的】\n${result.factsExcerpt}\n\n${body}` : body, maxChars);
+    return boundedSearchText(facts ? `${title}\n${facts}\n\n${body}` : body, maxChars);
   }
   const lead = leadDialogue(result, maxChars);
   lines.push(...lead.lines);
@@ -1676,7 +1735,7 @@ export function renderSearchBlock(result, { maxChars = 1600 } = {}) {
 
   // 联想召回：关键词之外"想起相关的"（2026-12-02，移植上游 associate）。
   if (Array.isArray(result.related) && result.related.length) {
-    lines.push('', '【想起相关的】');
+    lines.push('', '【检索关联项】');
     for (const item of result.related) {
       const reply = replyText(item);
       const label = item.selfSendLabel || (item.qqBody ? QQ_ORIGIN : '');
@@ -1687,7 +1746,7 @@ export function renderSearchBlock(result, { maxChars = 1600 } = {}) {
   const extLines = extendedLines(result.extended);
   if (extLines.length) lines.push('', ...extLines);
   if (missing) lines.push('', `（注意：${missing}结果只覆盖读到的部分。）`);
-  // 隐约联想到（Step 5）：最多一条，轻轻附在最后
+  // 间接的线索（Step 5）：最多一条，轻轻附在最后
   const driftLines = driftLinesOf(result.drift);
   if (driftLines.length) lines.push('', ...driftLines);
   return boundedSearchText(lines.join('\n'), maxChars);

@@ -37,7 +37,7 @@ export const TRACE_SCHEMA_VERSION = '2.1';
 const VERSION_LIMIT = 2048;
 const versions = new Map();
 const stampOf = (s) => [s.dev, s.ino, s.ctimeNs, s.mtimeNs, s.size].join(':');
-function checksum(file, expected, stamp) {
+function checksum(file, expected, stamp, confirmOpenChange = false) {
   const hash = crypto.createHash('sha256');
   const buf = Buffer.allocUnsafe(64 * 1024);
   const fd = fs.openSync(file, 'r');
@@ -49,11 +49,21 @@ function checksum(file, expected, stamp) {
     for (let n; (n = fs.readSync(fd, buf, 0, buf.length, null)) > 0; read += n) {
       hash.update(buf.subarray(0, n));
     }
-    if (BigInt(read) !== expected.size || stampOf(fs.fstatSync(fd, { bigint: true })) !== stampOf(opened) ||
-        stampOf(fs.statSync(file, { bigint: true })) !== stamp) {
+    const onOpen = stampOf(opened);
+    if (BigInt(read) !== expected.size || opened.size !== expected.size ||
+        stampOf(fs.fstatSync(fd, { bigint: true })) !== onOpen ||
+        stampOf(fs.statSync(file, { bigint: true })) !== onOpen) {
       throw new Error('记忆文件验读期间发生变化');
     }
-    return hash.digest('hex');
+    const result = hash.digest('hex');
+    if (onOpen === stamp) return { hash: result };
+    // 同步盘的旧日备可能在第一次打开时只改 ctime。限定旧件，必须从这个新标识再严格验读
+    // 一遍，且两次完整字节摘要相同。期间再变、换件、改大小或改写时刻均不放行。
+    if (!confirmOpenChange || expected.mtimeNs !== opened.mtimeNs ||
+        checksum(file, opened, onOpen).hash !== result) {
+      throw new Error('记忆文件验读期间发生变化');
+    }
+    return { hash: result, confirmedStamp: onOpen };
   } finally { fs.closeSync(fd); }
 }
 
@@ -68,7 +78,7 @@ export function readVersionedFile(file, expected = sourceVersion(file, { digest:
   return bytes;
 }
 
-export function sourceVersion(file, { digest = false } = {}) {
+export function sourceVersion(file, { digest = false, archived = false, archiveChecks } = {}) {
   let s;
   const now = BigInt(Date.now());
   try {
@@ -80,12 +90,27 @@ export function sourceVersion(file, { digest = false } = {}) {
   }
   if (!s.isFile()) throw new Error('记忆路径不是普通文件');
   const stamp = stampOf(s);
+  // 一次旧收件核对包括取版和末次验版。只允许同一件在其中一次打开时复读。
+  // 两轮之间标识已变就中止。已用过一次复读时，末次打开不得再变。
+  let confirm = archived === true && digest === true;
+  if (confirm && archiveChecks) {
+    const priorCheck = archiveChecks.get(file);
+    if (priorCheck && priorCheck.stamp !== stamp) throw new Error('记忆文件验读期间发生变化');
+    if (priorCheck) confirm = !priorCheck.retried;
+    else archiveChecks.set(file, { stamp, retried: false });
+  }
   const recent = now - s.ctimeNs / 1000000n < 32n;
   const prior = versions.get(file);
   const same = prior?.stamp === stamp;
   if (!digest && !recent && !same) return stamp;
   if (same && prior.stable && !recent) return digest ? prior.digest : prior.key;
-  const hash = checksum(file, s, stamp);
+  const { hash, confirmedStamp } = checksum(file, s, stamp, confirm);
+  if (confirmedStamp) {
+    archiveChecks?.set(file, { stamp: confirmedStamp, retried: true });
+    // 不用打开前的标识缓存这次结果。上层仍按摘要绑定读到的字节，处理后再核一次。
+    versions.delete(file);
+    return contentVersion(s.size, hash);
+  }
   // 初见时已稳定的文件，普通读者此前拿到的是 stamp。随后只因有人要求内容摘要，
   // 不能改变普通读者手中的版本号。短时窗内仍逐次验算，等长改写必须使旧索引失效。
   const key = same && prior.hash === hash ? prior.key : !recent && !same ? stamp : stamp + ':' + hash;
@@ -160,6 +185,44 @@ function sha256Hex(text) {
   return crypto.hash('sha256', text, 'hex');
 }
 
+// 同一目录、同一编号可能先后属于两次创建。只取角色登记或独立恢复的来历，
+// 不把改名、更新简介、普通保存的文件替换当成换代。缺清单的旧布局仍可用，
+// 但同样缺少来历的两份旧档无法仅靠这里区分。这个值只检查变化，不授予权限。
+export function characterSourceStamp(dir, expectedId) {
+  const { origins } = characterOrigins(dir, expectedId);
+  return origins.length ? sha256Hex(JSON.stringify(origins)) : '';
+}
+
+// 持久的本人选择随已核对的同一代转移。恢复包可能只有来源证明而没有原登记文件。
+// 切勿用这个较窄的跨设备标记替代当前进程的绑定、权限和临时选择核验。
+export function characterLineageStamp(dir) {
+  const { id, born } = characterOrigins(dir);
+  if (!id || !born || !Number.isFinite(Date.parse(born)) || new Date(born).toISOString() !== born) return '';
+  return sha256Hex(JSON.stringify([id, born]));
+}
+
+function characterOrigins(dir, expectedId) {
+  const origins = [];
+  let id = expectedId, born;
+  for (const name of ['character.json', 'soul-import-origin.json']) {
+    const file = path.join(dir, name);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (!stat.isFile()) throw new Error('无法核对角色登记');
+    const row = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file)));
+    const at = row?.createdAt ?? '';
+    if (typeof row?.id !== 'string' || !row.id.trim() || (id && id !== row.id) ||
+        typeof at !== 'string' || (at && born && born !== at) ||
+        (name === 'soul-import-origin.json' && row.version !== 1)) {
+      throw new Error('无法核对角色来历');
+    }
+    id = row.id;
+    if (at) born = at;
+    origins.push([name, id, at]);
+  }
+  return { id, born, origins };
+}
+
 // 只承认从 JSONL 重新计算且整棵对象树已冻结的原迹。外部传入的对象即使带
 // content_hash 或仅冻结表层也要重算，不能让篡改后的记录绕过真删屏障。
 const verifiedImmutable = new WeakSet();
@@ -225,6 +288,35 @@ export function judgmentReference(id, record) {
   const card_key = computeTextHash(canonicalJson(['judgment-card-v1', source, card_role, record.createdAt,
     record.sourceId ?? '', record.messageId ?? '', record.message_id ?? '', record.original_text_hash ?? '']));
   return { ...source, card_role, card_key };
+}
+
+// 深思可以同文、同刻、同分，保留选择却不同。把已写定的整版和实际引文绑在一起，
+// 不再抄一遍判断、姓名或原件。未留正式原件摘要的旧版不追认。
+export function deepJudgmentVersion(entry, source, text) {
+  if (entry?.trigger_type !== 'deep_reflection' || !entry.view_id || !entry.recorded_at ||
+      entry.target_trace_id !== entry.id || entry.id !== source?.id ||
+      !validTextHash(entry.reviewed_source ?? entry.recorded_source)) return '';
+  return 'sha256:' + sha256Hex(canonicalJson(['deep-judgment-v1', entry, source, text]));
+}
+
+// 与事件队列共用已有的落盘格式。编号含入队时各字段的校验值，非身份证明。
+export function internalTraceId(id, item) {
+  return 'tr_in_' + id + '_' + sha256Hex(JSON.stringify([id, item])).slice(0, 32);
+}
+
+// 查询码只定位本册一条私密原迹，不授予读权。原迹、判断日志、原卡都要现查。
+export function deepTraceCode(dir, record) {
+  const p = record?.provenance, kind = 'memory_judge.deep_reflection';
+  if (!dir || !validTextHash(p?.judgment_version) || !p.judgment_source?.id ||
+      record.privacy_domain !== 'private_self' || record.epistemic_degraded ||
+      record.epistemic?.claim_level !== 'internal_experience' || p.source_type !== 'first_hand_internal' ||
+      p.channel !== kind || record.payload?.kind !== kind || typeof record.payload.text !== 'string') return '';
+  const id = /^tr_in_([a-f0-9]{32})_[a-f0-9]{32}$/.exec(record.trace_id)?.[1];
+  if (!id || internalTraceId(id, {
+    text: record.payload.text, privacy_domain: record.privacy_domain, kind, withGist: true,
+    judgmentSource: p.judgment_source, judgmentVersion: p.judgment_version, at: record.created_at,
+  }) !== record.trace_id || record.content_hash !== computeTraceHash(record)) return '';
+  return 'rv1.' + sha256Hex(canonicalJson(['reflected-view-v1', path.resolve(dir), record.trace_id, record.content_hash])).slice(0, 32);
 }
 
 // 手选的多条聊天会成为同一条手动记录，不能按通用手记或某个人的一句原话读取。
@@ -516,10 +608,12 @@ export function* readMemoryLines(file, expected, append) {
   const fd = fs.openSync(file, 'r');
   try {
     const bound = expected !== null && typeof expected === 'object';
+    // 标识约束不能替代同一批字节的摘要。旧收件同时核对两者。
+    const digest = bound ? expected.digest : expected;
     const initial = fs.fstatSync(fd, { bigint: true });
     if (bound && stampOf(initial) !== expected.stamp) throw new Error('记忆文件打开时版本不符');
     const size = Number(initial.size);
-    let verify = append || (expected !== undefined && !bound) ? crypto.createHash('sha256') : null;
+    let verify = append || digest !== undefined ? crypto.createHash('sha256') : null;
     let left = size;
     const buffer = Buffer.allocUnsafe(Math.min(512 * 1024, Math.max(1, left)));
     const parts = [];
@@ -566,7 +660,7 @@ export function* readMemoryLines(file, expected, append) {
     if (bound && stampOf(fs.fstatSync(fd, { bigint: true })) !== expected.stamp)
       throw new Error('记忆文件读取期间发生变化');
     const hash = verify?.digest('hex');
-    if (hash && expected !== undefined && !bound && contentVersion(size, hash) !== expected)
+    if (hash && digest !== undefined && contentVersion(size, hash) !== digest)
       throw new Error('记忆内容与所核版本不符');
     if (append && ended) append.next = { bytes: size, hash };
   } finally {

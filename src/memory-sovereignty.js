@@ -23,15 +23,17 @@
  *
  * Step 1 只造底座：本模块还没有接进热卡 / 检索 / 联想 / 分析索引（那是 Step 2）。
  */
-import { accountScopeOf } from './qq-account-scope.js';
+import { accountScopeOf, accountKey } from './qq-account-scope.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
-import { dialogueReceipts, receiptRefs, verifiedOldTurns } from './memory-inbox.js';
+import { dialogueReceipts, receiptRefs, verifiedOldTurns, withInboxWriteLock } from './memory-inbox.js';
 import { sliceHead } from './safe-text.js';
-import { computeTextHash, computeTraceHash, recordBodyText, distinctLongMessages, dialogueRef, originalTextRef, readMemoryLines, readVersionedFile, sourceVersion } from './memory-trace.js';
-import { INBOX_ARCHIVE_DIR, RECALLED_MESSAGES_FILE, rawOnlyMessage } from './memory-tape-fields.js';
+import { computeTextHash, computeTraceHash, recordBodyText, distinctLongMessages, originalTextRef, readMemoryLines, readVersionedFile, sourceVersion } from './memory-trace.js';
+import { eligibleInboxText, inboxMessageNumber, validInboxAccount, validRecallSide, validStoredReplies,
+  INBOX_ARCHIVE_DIR, RECALLED_MESSAGES_FILE, explicitInboxDomain, rawOnlyMessage, restrictedInboxMessage } from './memory-tape-fields.js';
 
 export { RECALLED_MESSAGES_FILE };
 
@@ -76,7 +78,9 @@ function appendLine(file, record) {
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error;
   }
-  fs.appendFileSync(file, `${needsNewline ? '\n' : ''}${JSON.stringify(record)}\n`, { encoding: 'utf8' });
+  // 收起或放回后才更新派生阅读页。先请求系统刷新选择，异常交给上层核对实际写入情况。
+  fs.appendFileSync(file, `${needsNewline ? '\n' : ''}${JSON.stringify(record)}\n`,
+    { encoding: 'utf8', flush: record.op === 'set_shield' });
 }
 
 // ── 写入 ────────────────────────────────────────────────────────────────────
@@ -127,7 +131,16 @@ export function appendSovereigntyEvent(sovereigntyPath, input = {}) {
   return event;
 }
 
+function validChecks(value, keys) {
+  if (value === undefined) return true;
+  if (!Array.isArray(value) || !value.length || !Array.isArray(keys)) return false;
+  const eligible = new Set(keys);
+  return value.every(pair => Array.isArray(pair) && pair.length === 2 &&
+    typeof pair[0] === 'string' && eligible.has(pair[0]) && typeof pair[1] === 'string' && HASH_RE.test(pair[1]));
+}
+
 function checkPurgeBarrier(barrier) {
+  if (!validChecks(barrier?.inbox_checks_v1, barrier?.message_keys)) return '收件核对项格式错误';
   if (!validMessageKeys(barrier?.source_hashes)) return '长句来源指纹格式错误';
   if (!validMessageKeys(barrier?.message_keys)) return '消息指纹格式错误';
   if (!barrier || typeof barrier !== 'object') return '屏障不是对象';
@@ -158,12 +171,16 @@ export function appendPurgeBarrier(purgeBarriersPath, input = {}) {
     target_id: typeof src.target_id === 'string' ? src.target_id.trim() : src.target_id,
     target_content_hash: src.target_content_hash,
     ...(src.source_hashes !== undefined ? { source_hashes: src.source_hashes } : {}),
+    ...(src.whole_note_text_v1 === true && { whole_note_text_v1: true }),
+    ...(src.assembled_note_text_v1 === true && { assembled_note_text_v1: true }),
+    ...(src.inbox_checks_v1 !== undefined ? { inbox_checks_v1: src.inbox_checks_v1 } : {}),
     ...(src.message_keys !== undefined ? { message_keys: src.message_keys } : {}),
     continuity_checked: src.continuity_checked === undefined ? false : src.continuity_checked,
   };
   const problem = checkPurgeBarrier(barrier);
   if (problem) throw new Error(`appendPurgeBarrier：拒绝写入——${problem}`);
-  appendLine(purgeBarriersPath, barrier);
+  // 就地清理也会合并并替换这本账。避免并发追加已返回成功，却被较早的并集覆盖。
+  withInboxWriteLock(path.dirname(purgeBarriersPath), () => appendLine(purgeBarriersPath, barrier));
   return barrier;
 }
 
@@ -289,6 +306,10 @@ export function absorbPurgeBarriers(state, rows, label = 'purge-barriers.jsonl')
       value.source_hashes = Array.isArray(value.source_hashes)
         ? value.source_hashes.filter(hash => typeof hash === 'string' && HASH_RE.test(hash)) : [];
     }
+    if (!validChecks(value.inbox_checks_v1, value.message_keys)) {
+      state.warnings.push({ file: label, line, reason: 'invalid_inbox_checks' });
+      delete value.inbox_checks_v1; // 既有读限制仍生效。清理、恢复和备份遇到损坏则停。
+    }
     const problem = checkPurgeBarrier(value);
     if (problem) {
       state.warnings.push({ file: label, line, reason: `barrier_rejected: ${problem}` });
@@ -299,6 +320,23 @@ export function absorbPurgeBarriers(state, rows, label = 'purge-barriers.jsonl')
     for (const hash of value.source_hashes ?? []) state.purgedHashes.add(hash);
     for (const key of value.message_keys ?? []) (state.purgedMessageKeys ??= new Set()).add(key);
     state.barriers.push(value);
+  }
+  // 同号异文仍沿用各自的既有限制，不能拼出新的整句来源。旧账顺序不能证明哪条是主文。
+  const quoted = row => row?.whole_note_text_v1 === true ||
+    (row?.assembled_note_text_v1 === true && /^mem_/.test(row.target_id));
+  if (state.barriers.some(quoted)) {
+    const rowsById = new Map();
+    for (const row of state.barriers) {
+      if (!nonEmptyString(row.barrier_id)) continue;
+      const id = row.barrier_id.trim();
+      const prior = rowsById.get(id);
+      rowsById.set(id, prior === undefined || isDeepStrictEqual(prior, row) ? row : null);
+    }
+    state.wholeNoteTexts = new Set();
+    for (const row of rowsById.values()) {
+      if (quoted(row) && row.continuity_checked === true && !row.source_hashes?.length &&
+          /^(mem_|tr_)/.test(row.target_id)) state.wholeNoteTexts.add(row.target_content_hash);
+    }
   }
   return state;
 }
@@ -396,6 +434,38 @@ export function messageKeysOf(record) {
   return [...new Set(ids.map(archiveMessageId).filter(Boolean).map((id) => computeTextHash(JSON.stringify([conversation, id]))))];
 }
 
+// 只在清理原件前收紧核对。不得作为额外的正文屏障，更不证明发言者身份或读取资格。
+// 编号与同一句的全文、账号一起核对，不能从一组编号和另一组摘要各挑一个。
+export function inboxCheckValue(key, scope, hash) {
+  return typeof hash === 'string' && HASH_RE.test(hash)
+    ? computeTextHash(JSON.stringify(['inbox-check-v1', key, scope, hash])) : '';
+}
+
+export function inboxPurgeChecks(record, keys, state) {
+  const row = rawRecord(record), conversationKey = conversationOf(row);
+  if (!conversationKey || !keys.length) return [];
+  const eligible = new Set(keys), checks = [];
+  const add = (ref, hash, scope) => {
+    const id = archiveMessageId(ref?.message_id);
+    if (!id) return;
+    const [key] = messageKeysOf({ conversationKey, messageId: id });
+    const match = inboxCheckValue(key, scope, hash);
+    if (match && eligible.has(key)) checks.push([key, match]);
+  };
+  if (Array.isArray(row.messageRefs)) {
+    for (const ref of row.messageRefs) {
+      add(ref, ref?.original_text_hash || ref?.text_hash, accountScopeOf(ref));
+    }
+  } else if (Array.isArray(row.payload?.turns)) {
+    for (const t of row.payload.turns) {
+      if (!t || typeof t.text !== 'string') continue;
+      add(t, clippedSourceHash(row, t, state) || t.original_text_hash || t.text_hash ||
+        (!oldClip(t) && computeTextHash(t.text)), accountScopeOf(row));
+    }
+  }
+  return checks;
+}
+
 // 用于限制，不能把收件指针冒充平台消息号，让缺号旧资料逃过同文保护。
 function protectionKeys(record) {
   const row = rawRecord(record);
@@ -420,6 +490,85 @@ function noteHashHit(record, accepts) {
   const list = noteOf(record)?.field_hashes;
   return Array.isArray(list) && list.some(hash => typeof hash === 'string' && accepts(hash));
 }
+// 只在阅读时暂缓完整引文。不能由此判定抄写或永久移除一版手记。
+// 保留字词、次序和内部空白。只认整字段多一个句读，或配对引号里的完整原句。
+export function heldNoteQuote(value, state) {
+  const hashes = state?.wholeNoteTexts;
+  return !!hashes?.size && hasQuotedText(value, hash => hashes.has(hash));
+}
+
+// 三类限制沿用各自的后果。只共享逐栏、逐句核对，不把撤回或收件隐私写成真删屏障。
+function hasQuotedText(value, accepts, whole) {
+  if (typeof value !== 'string' || value.length < 8) return false;
+  const matches = s => s.length >= 8 && (s.length >= 16 || [...s].length >= 8) && accepts(computeTextHash(s));
+  const end = s => /[。！？.!?]$/u.test(s) && matches(s.slice(0, -1).trim());
+  const field = value.normalize('NFC').trim();
+  if ((whole && [...field].length >= 8 && whole.has(computeTextHash(field))) || end(field)) return true;
+  // 同类引号也有内外层。额外回看只在单栏上限内进行。重复的候选只在本栏暂存，
+  // 换一条原句、一个角色或一份可见范围，都不能从这里带走内容或上次的结论。
+  const span = 200;
+  let checked;
+  const quoted = (start, stop) => {
+    if (stop - start < 8) return false;
+    const quote = field.slice(start, stop).trim();
+    if (quote.length < 8) return false;
+    if (quote.length <= span) {
+      checked ??= new Set();
+      if (checked.has(quote)) return false;
+      if (checked.size < span) checked.add(quote);
+    }
+    return matches(quote) || end(quote);
+  };
+  for (const [left, right] of ['“”', '‘’', '「」', '『』']) {
+    const opens = [];
+    let lastOpen = -1;
+    for (let i = 0; i < field.length; i++) {
+      if (field[i] === left) { lastOpen = i; opens.push(i + 1); }
+      if (field[i] !== right || !opens.length) continue;
+      const start = opens.pop();
+      if ((i - start <= span || lastOpen < start) && quoted(start, i)) return true;
+    }
+  }
+  // 直引号不分开闭。空对也要占两个位置，不把两对之间的独立文字夹成引文。
+  // 只从奇数位开到偶数位闭，须整个片段精确命中，不能靠内层同词猜出处。
+  for (const mark of ['"', '＂']) {
+    const starts = [];
+    for (let i = field.indexOf(mark); i >= 0; i = field.indexOf(mark, i + 1)) {
+      starts.push(i + 1);
+      if (starts.length > span / 2 + 1) starts.shift();
+      i = field.indexOf(mark, i + 1);
+      if (i < 0) break;
+      for (let j = starts.length - 1; j >= 0; j--) {
+        if (j < starts.length - 1 && i - starts[j] > span) break;
+        if (quoted(starts[j], i)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// 旧内省把几个字段拼到一行。限定有手记来源的原迹，嵌在一行的句读须对回字段摘要。
+function heldNoteTrace(record, accepts, whole) {
+  const source = record?.provenance?.note_source;
+  if (!Array.isArray(source?.field_hashes)) return false;
+  const body = recordBodyText(record);
+  if (!body) return false;
+  // 两栏的半个引号不能拼成一对。先按旧写者的摘要找回每一栏，再分别核引文。
+  const fields = new Set(source.field_hashes);
+  const pieces = body.split(' —— ');
+  for (let i = 0; i < pieces.length; i++) {
+    const label = i === 0 ? /^\[(?:相信|线程)[^\]]*\] /u : /^(?:条目理由|因为|重新考虑的条件|这次变动的原因|下一步)：/u;
+    if (!label.test(pieces[i])) continue;
+    let field = pieces[i].replace(label, '');
+    for (let j = i; field.length <= 200; ) {
+      if (fields.has(computeTextHash(field)) && hasQuotedText(field, accepts, whole)) return true;
+      if (++j >= pieces.length) break;
+      field += ' —— ' + pieces[j];
+    }
+  }
+  return false;
+}
+
 function recordIds(record) {
   const ids = [];
   const noteId = noteOf(record)?.id;
@@ -427,7 +576,7 @@ function recordIds(record) {
   for (const key of ['trace_id', 'id', 'sourceId', 'messageId', 'message_id', 'recalledMessageId', 'recalled_message_id']) {
     const value = record?.[key];
     if (nonEmptyString(value)) ids.push(value.trim());
-    else if (/message_?id$/i.test(key) && archiveMessageId(value)) ids.push(String(value));
+    else if (value !== undefined && /message_?id$/i.test(key) && archiveMessageId(value)) ids.push(String(value));
   }
   // 合并后仍有原件编号。先合并、后收起或真删其中一条时，不能借新编号回显旧话。
   if (Array.isArray(record?.mergedFrom)) {
@@ -441,32 +590,43 @@ function recordIds(record) {
 const oldSources = new WeakMap();
 const inboxSnapshots = new Map();
 function oldClip(turn) {
-  return turn?.text?.length === 600 && !turn.text_hash && /^msg:[a-f0-9]{20}$/.test(turn.ref);
+  // sliceHead 不会把代理对拆开。600 的前一格遇到非 BMP 字符时只会留下 599 个码元。
+  return [599, 600].includes(turn?.text?.length) && !turn.text_hash && /^msg:[a-f0-9]{20}$/.test(turn.ref);
 }
-function oldKey(scope, conv, ref) {
-  return computeTextHash(JSON.stringify([scope, conv.trim(), ref]));
+function oldKey(scope, conv, ref, prefix = '') {
+  return computeTextHash(JSON.stringify([scope, conv.trim(), ref, prefix]));
 }
 export function clippedSourceHash(row, turn, state) {
   if (!oldClip(turn) || !oldSources.has(state)) return '';
-  const key = oldKey(accountScopeOf(row), conversationOf(row), turn.ref);
+  const key = oldKey(accountScopeOf(row), conversationOf(row), turn.ref, turn.text);
   return oldSources.get(state).get(key) || '';
 }
 
-function inboxVersions(dir) {
+// 不确定时只收窄读权，不能把一条同前缀的完整短句当成真删对象。物理清理须另核原件。
+export function unresolvedPurgeClip(row, state) {
+  return Boolean(state.purgedHashes?.size && Array.isArray(row?.payload?.turns)
+    && row.payload.turns.some(t => oldClip(t) && !clippedSourceHash(row, t, state)));
+}
+
+function* inboxSources(dir) {
   dir = path.resolve(dir);
+  yield path.join(dir, 'memory-inbox.jsonl');
+  yield path.join(dir, 'memory-inbox.jsonl.1');
   const archive = path.join(dir, INBOX_ARCHIVE_DIR);
-  const files = [path.join(dir, 'memory-inbox.jsonl'), path.join(dir, 'memory-inbox.jsonl.1')];
   const folder = fs.lstatSync(archive, { throwIfNoEntry: false });
   if (folder) {
     if (!folder.isDirectory()) throw Error('收件归档不是本地目录');
-    for (const name of fs.readdirSync(archive).filter(f => /^\d{4}-\d{2}\.jsonl$/.test(f)).sort()) files.push(path.join(archive, name));
+    for (const name of fs.readdirSync(archive).filter(f => /^\d{4}-\d{2}\.jsonl$/.test(f)).sort()) yield path.join(archive, name);
   }
+}
+
+function inboxVersions(dir, archiveChecks) {
   const stamps = [];
-  for (const file of files) {
+  for (const file of inboxSources(dir)) {
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!stat) continue;
     if (!stat.isFile()) throw Error('长句来源不是本地文件');
-    stamps.push([file, sourceVersion(file, { digest: true })]);
+    stamps.push([file, sourceVersion(file, { digest: true, archived: !!archiveChecks, archiveChecks })]);
   }
   return stamps;
 }
@@ -490,9 +650,49 @@ export function receiptVersion(state, dir) {
 const inboxLimits = new WeakMap();
 const limitFiles = new Map();
 // Keep at most 128 sets of restriction data. Empty months need only a
-// content version, so a second pass over decades need not parse them again.
+// content version and a small negative filter, never the original messages.
 const emptyLimitVersions = new Map();
-function limitedRows(lines, strict = false, notices = null) {
+function inboxRecall(item) {
+  if (item.eventKind !== 'recall' && !item.recalledMessageId && !item.recalled_message_id) return null;
+  const side = item.eventKind === 'recall' && validRecallSide(item.recallSide) &&
+    !item.messageId && !item.message_id && !item.groupName && item.isSelf === false &&
+    typeof item.senderId === 'string' && item.senderId.length > 0 &&
+    item.platform === 'qq' && item.kind === 'private' && item.private === true && item.direct === true &&
+    !item.groupId && item.conversationKey === 'private:' + item.senderId &&
+    validInboxAccount(item.qqScope) && !['conversation_key', 'qq_scope', 'recalled_message_id', 'recalled_at']
+      .some(k => Object.hasOwn(item, k)) && item.at === item.recalledAt && typeof item.at === 'string' &&
+    Number.isFinite(Date.parse(item.at)) && new Date(item.at).toISOString() === item.at &&
+    inboxMessageNumber(item.recalledMessageId) === item.recalledMessageId;
+  return {
+    ...(side && { source: 'qq_friend_recall_' + item.recallSide, recalled_at: item.recalledAt }),
+    recalled_message_id: archiveMessageId(item.recalledMessageId ?? item.recalled_message_id ?? item.messageId ?? item.message_id),
+    text_hash: String(item.recalledTextHash ?? item.recalled_text_hash ?? '').trim(),
+    conversation_key: conversationOf(item), qq_scope: accountScopeOf(item),
+  };
+}
+
+// 每卷核验限制时顺手记两个编号桶。只用于证明某号不可能在本卷，碰桶仍须
+// 逐条核原件。提示只在内存中跟随完整内容版本，不存消息号、原句或持久索引。
+function numberBuckets(version) {
+  const bytes = Number(version.split(':', 1)[0]);
+  return new Uint32Array(2 ** Math.min(13, Math.max(3, Math.ceil(Math.log2(bytes / 512 || 1)))));
+}
+function numberHit(bits, id, add = false) {
+  if (!bits) return true;
+  const n = Number(id);
+  const mixed = (n ^ Math.trunc(n / 0x100000000)) >>> 0;
+  const half = bits.length >>> 1;
+  const a = (mixed >>> 5) & (half - 1), first = 1 << (mixed & 31);
+  const other = Math.imul(mixed, 0x9e3779b1) >>> 0;
+  const b = half + ((other >>> 15) & (half - 1)), second = 1 << (other >>> 27);
+  if (add) {
+    bits[a] |= first;
+    bits[b] |= second;
+  }
+  return (bits[a] & first) !== 0 && (bits[b] & second) !== 0;
+}
+
+function limitedRows(lines, strict = false, notices = null, numbers) {
   const rows = [];
   for (const value of lines) {
     let item = value;
@@ -504,16 +704,19 @@ function limitedRows(lines, strict = false, notices = null) {
       if (strict) throw Error('收件来源无法核验');
       continue;
     }
-    if (notices && (item.eventKind === 'recall' || item.recalledMessageId || item.recalled_message_id)) {
-      const notice = {
-        recalled_message_id: archiveMessageId(item.recalledMessageId ?? item.recalled_message_id ?? item.messageId ?? item.message_id),
-        text_hash: String(item.recalledTextHash ?? item.recalled_text_hash ?? '').trim(),
-        conversation_key: conversationOf(item), qq_scope: accountScopeOf(item),
-      };
+    if (numbers && item.eventKind !== 'recall') {
+      // 用与原件核对相同的归一化。主键和旧别名冲突时两边都可能需要否决。
+      for (const raw of [item.messageId, item.message_id]) {
+        const id = archiveMessageId(raw);
+        if (id) numberHit(numbers, id, true);
+      }
+    }
+    const notice = notices && inboxRecall(item);
+    if (notice) {
       if (checkRecallRow(notice)) throw Error('收件撤回缺少可核对的指纹或编号');
       notices.push(notice);
     }
-    if ((item.eventKind && item.eventKind !== 'message') || !rawOnlyMessage(item)) continue;
+    if ((item.eventKind && item.eventKind !== 'message') || !restrictedInboxMessage(item)) continue;
     const time = item.at ?? item.createdAt;
     rows.push({
       conversation_key: conversationOf(item), qq_scope: accountScopeOf(item),
@@ -535,6 +738,7 @@ function sourceLimits(rows) {
   return {
     signatures: new Set(rows.map(row => computeTextHash(JSON.stringify(row)))),
     version: computeTextHash(JSON.stringify(rows)),
+    textHashes: evidence.recalledHashes,
     blocks: row => matchesSource(row, evidence),
     unresolved(row, clipped) {
       const conv = conversationOf(row), account = accountScopeOf(row);
@@ -556,64 +760,398 @@ function recallKey(row) {
     archiveMessageId(row.recalled_message_id), row.text_hash || '']));
 }
 
-function readInboxAccess(dir) {
-  const before = inboxVersions(dir);
-  const rows = [], notices = new Map(), pending = new Map();
+// 通用编号用于遮挡原件。明示方向可能只在某一份成功的通知中留下，
+// 同号另一侧、旧的无方向占位和正文未核的记录均不能覆盖这一份证明。
+function noticeProofKey(row) {
+  const key = recallKey(row);
+  return /^qq_friend_recall_(?:peer|self)(?:_unverified)?$/.test(row.source)
+    ? computeTextHash(JSON.stringify([key, row.source, row.recalled_at])) : key;
+}
+
+function additionalNotices(state, notices) {
+  for (const row of state.recalls) {
+    notices.delete(recallKey(row));
+    notices.delete(noticeProofKey(row));
+  }
+  return [...notices.values()];
+}
+
+function readInboxAccess(dir, archived = false) {
+  const archiveChecks = archived === true ? new Map() : undefined;
+  const before = inboxVersions(dir, archiveChecks);
+  const rows = [], notices = new Map(), pending = new Map(), numbers = new Map();
   for (const [file, version] of before) {
-    if (emptyLimitVersions.has(file) && emptyLimitVersions.get(file) === version) continue;
+    const empty = emptyLimitVersions.get(file);
+    if (empty?.version === version) {
+      numbers.set(file, empty.bits);
+      continue;
+    }
     let hit = limitFiles.get(file);
     if (!hit || hit.version !== version) {
       const extra = [];
-      hit = { version, rows: limitedRows(readMemoryLines(file, version), true, extra), notices: extra };
+      const expected = archiveChecks ? { stamp: archiveChecks.get(file)?.stamp, digest: version } : version;
+      const bits = numberBuckets(version);
+      hit = { version, bits, rows: limitedRows(readMemoryLines(file, expected), true, extra, bits), notices: extra };
       pending.set(file, hit);
     }
+    numbers.set(file, hit.bits);
     for (const row of hit.rows) rows.push(row);
-    for (const row of hit.notices) notices.set(recallKey(row), row);
+    for (const row of hit.notices) notices.set(noticeProofKey(row), row);
   }
   // 版本核对前不发布。文件被换走又恢复原字节时，不得把中途读到的空表当成原版。
-  if (pending.size && JSON.stringify(inboxVersions(dir)) !== JSON.stringify(before)) throw Error('核对收件限制时原件已变');
+  if (pending.size && JSON.stringify(inboxVersions(dir, archiveChecks)) !== JSON.stringify(before)) throw Error('核对收件限制时原件已变');
   for (const [file, hit] of pending) {
     if (!hit.rows.length && !hit.notices.length) {
       limitFiles.delete(file);
       if (!emptyLimitVersions.has(file) && emptyLimitVersions.size >= 2048)
         emptyLimitVersions.delete(emptyLimitVersions.keys().next().value);
-      emptyLimitVersions.set(file, hit.version);
+      emptyLimitVersions.set(file, { version: hit.version, bits: hit.bits });
       continue;
     }
     emptyLimitVersions.delete(file);
     if (!limitFiles.has(file) && limitFiles.size >= 128) limitFiles.delete(limitFiles.keys().next().value);
     limitFiles.set(file, hit);
   }
-  return { limits: sourceLimits(rows), notices, before };
+  return { limits: sourceLimits(rows), notices, before, archiveChecks, numbers };
 }
 
-// 独立账本本来就随私有包迁移。只有缺失另一份凭据的撤回，才额外要求带齐收件。
-function restrictionKeys(dir, all) {
-  const { limits, notices } = readInboxAccess(dir);
-  const set = new Set(limits?.signatures);
-  if (notices.size || all) {
-    const state = loadSovereigntyState({ recalledPath: path.join(dir, RECALLED_MESSAGES_FILE) });
-    if (state.warnings.length) throw Error('撤回账本不完整，无法核验收件限制');
-    for (const row of state.recalls) {
-      if (all) set.add(recallKey(row));
-      else notices.delete(recallKey(row));
-    }
-    for (const key of notices.keys()) set.add(key);
+// 原件的使用限制和引文的临时保护分开核。后者允许同等或更强的
+// 独立整句保护继续生效，不能反过来用局部保护代替账本或真删。
+function restrictionsFor(dir, archived = false) {
+  const { state, held, incoming, limits } = readNoteProof(dir, undefined, archived);
+  const keys = new Set(limits?.signatures);
+  let pairable = !keys.size;
+  for (const row of incoming) {
+    keys.add(recallKey(row));
+    if (!held.has(noteTarget(row)?.ref)) pairable = false;
   }
-  return set;
+  const quotes = new Map();
+  for (const [ref, hash] of held) {
+    if (!independentQuote(state, hash)) quotes.set(ref, hash);
+  }
+  return { state, keys, quotes, pairable };
 }
 
-export function inboxRestrictionVersion(dir) {
-  const keys = restrictionKeys(dir, false);
-  return keys.size ? computeTextHash([...keys].sort().join('|')) : '';
+function carriesQuotes(holds, next) {
+  for (const [ref, hash] of holds) {
+    if (next.quotes.get(ref) !== hash && !independentQuote(next.state, hash)) return false;
+  }
+  return true;
 }
 
-// 旧包覆盖现有角色时，较新的限制不能随收件文件或另一份撤回账本一起被替换掉。
-export function preservesInboxRestrictions(previous, candidate) {
-  const prior = restrictionKeys(previous, true);
-  if (!prior.size) return true;
-  const next = restrictionKeys(candidate, true);
-  return [...prior].every(key => next.has(key));
+// 不把不同账号、另一封同文信或仅缺段的预览当成同一份受限原件。
+// 有平台秒时用平台秒，否则须有完全相同的入箱时刻。只在这次核对中保留摘要。
+function originalKey(row) {
+  const account = accountScopeOf(row), conversation = conversationOf(row);
+  const id = archiveMessageId(row.messageId ?? row.message_id);
+  const t = typeof row.at === 'number' ? row.at : Date.parse(row.at);
+  if (row.platform !== 'qq' || row.kind !== 'private' || row.private !== true ||
+      !account || !conversation || !id || !row.senderId || !Number.isFinite(t) || typeof row.text !== 'string' || !row.text.trim() ||
+      (row.eventKind && row.eventKind !== 'message')) return '';
+  // 写者在截短前计算整句摘要。缺摘要不能仅凭相同节选推导同一封信。
+  const original = row.original_text_hash;
+  if (original !== undefined && (!row.text.endsWith('…') || typeof original !== 'string' || !HASH_RE.test(original))) return '';
+  const second = row.platformTimeSec;
+  if (second != null && (!Number.isSafeInteger(second) || second <= 0 || second >= 1e10)) return '';
+  return computeTextHash(JSON.stringify([account, conversation, id, row.senderId, row.isOwner, row.isSelf,
+    second == null ? ['local', t] : ['platform', second], original ?? computeTextHash(row.text)]));
+}
+
+// 聊天气泡按编号保守遮挡，两侧可能恰好同号。只有明示方向、同账号同私聊、
+// 同侧完整原件唯一，才用它核手记。这是本次读权，不回填原话、不改变原始撤回集。
+const noteReceipts = new WeakMap();
+const noteMonths = new Map();
+
+function noteTarget(row) {
+  if (row.text_hash) return null;
+  const { source, recalled_at, conversation_key: key, qq_scope: account, recalled_message_id: id } = row;
+  const fromSelf = source === 'qq_friend_recall_self';
+  const peer = /^private:([1-9]\d*)$/.exec(key)?.[1];
+  const at = Date.parse(recalled_at);
+  if ((!fromSelf && source !== 'qq_friend_recall_peer') || !validInboxAccount(account) ||
+      !peer || !accountKey(peer) || accountKey(peer) === account || !id || inboxMessageNumber(id) !== id ||
+      !Number.isFinite(at) || row.qqScope !== undefined || row.conversationKey !== undefined) return null;
+  return { id, key, peer, account, fromSelf, at, ref: computeTextHash(JSON.stringify([account, key, id, fromSelf])) };
+}
+
+function addCandidate(found, ref, match) {
+  const prior = found.get(ref);
+  if (prior === null) return;
+  if (!match || (prior && prior.identity !== match.identity)) found.set(ref, null);
+  else if (!prior || match.at < prior.at) found.set(ref, match);
+}
+
+function scanCandidates(lines, byId, drop) {
+  const found = new Map();
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const row = JSON.parse(line);
+    if (row.eventKind === 'recall') continue;
+    const primary = archiveMessageId(row.messageId), alias = archiveMessageId(row.message_id);
+    if ((!byId.has(primary) && !byId.has(alias)) || drop?.(row)) continue;
+    for (const id of alias && primary !== alias ? [primary, alias] : [primary]) {
+      if (!byId.has(id)) continue;
+      const account = accountScopeOf(row), key = conversationOf(row);
+      for (const r of byId.get(id)) {
+        if (account && account !== r.account && row.qq_scope !== r.account) continue;
+        if (key && key !== r.key && row.conversation_key !== r.key) continue;
+        const direction = row.isSelf;
+        // 只有作者和方向相符，才能把反向同号件排除在候选外。
+        const author = typeof direction === 'boolean' && row.isOwner === !direction &&
+          (direction ? accountKey(row.senderId) === r.account : row.senderId === r.peer);
+        if (author && direction !== r.fromSelf) continue;
+        const identity = author && account === r.account && row.conversationKey === r.key &&
+          row.messageId === r.id && row.kind === 'private' && row.private === true && row.direct === true &&
+          !row.groupId && !row.replyIncomplete && validStoredReplies(row) &&
+          (!direction || row.qqSend) && eligibleInboxText(row, r.peer, r.account, '', accountKey) &&
+          [...row.text].length >= 8 && originalKey(row);
+        addCandidate(found, r.ref, identity ? { identity, at: typeof row.at === 'number' ? row.at : Date.parse(row.at),
+          hash: computeTextHash(row.text) } : null);
+      }
+    }
+  }
+  return found;
+}
+
+// 一卷只为全部待核编号合读一次。权限索引的“无标记月”仍可能藏有原件。
+// 缓存只保存匹配到的摘要、时间和冲突。版本或所问的身份改变时重核。
+function receiptTargets(records) {
+  const targets = new Map();
+  for (const row of records) {
+    const r = noteTarget(row);
+    if (r && !(targets.get(r.ref)?.at >= r.at)) targets.set(r.ref, r);
+  }
+  const byId = new Map();
+  for (const r of targets.values()) {
+    if (!byId.has(r.id)) byId.set(r.id, []);
+    byId.get(r.id).push(r);
+  }
+  return { targets, byId };
+}
+
+function receiptHolds(targets, found, identify = false) {
+  const result = new Map();
+  for (const [ref, match] of found) {
+    if (match && match.at <= targets.get(ref).at) result.set(ref, identify ? match : match.hash);
+  }
+  return result;
+}
+
+function resolveNoteReceipts(dir, records, access, drop, identify = false) {
+  const { targets, byId } = receiptTargets(records);
+  if (!targets.size) return new Map();
+  // 一卷只看它可能包含的编号。新增别卷的撤回，不会作废已核过的旧月。
+  const ordered = [...targets.keys()].sort().map(k => targets.get(k));
+  // 大量编号时避免按卷反复分组，退回一次整组匹配。
+  const whole = ordered.length > 1024 ? computeTextHash(JSON.stringify([...targets.keys()].sort())) : '';
+  const found = new Map(), pending = new Map();
+  const { before, archiveChecks } = access;
+  for (const [file, version] of before) {
+    const bits = access.numbers.get(file);
+    const selected = whole ? null : ordered.filter(r => numberHit(bits, r.id));
+    if (!whole && !selected.length) continue;
+    const query = whole || computeTextHash(JSON.stringify(selected.map(r => r.ref)));
+    let hit = !drop && noteMonths.get(file);
+    if (!hit || hit.version !== version || hit.query !== query) {
+      const expected = archiveChecks ? { stamp: archiveChecks.get(file)?.stamp, digest: version } : version;
+      const skip = drop && (row => drop(file, row));
+      hit = { query, version, matches: scanCandidates(readMemoryLines(file, expected), byId, skip) };
+      if (!drop) pending.set(file, hit); // 演练的过滤结果不属于在场版本
+    }
+    for (const [ref, match] of hit.matches) addCandidate(found, ref, match);
+  }
+  if (!isDeepStrictEqual(before, inboxVersions(dir, archiveChecks))) throw Error('核对撤回引文时收件已变');
+  for (const [file, hit] of pending) {
+    if (!noteMonths.has(file) && noteMonths.size >= 1024) noteMonths.delete(noteMonths.keys().next().value);
+    noteMonths.set(file, hit);
+  }
+  return receiptHolds(targets, found, identify);
+}
+
+// 窗口证词只能否决，不可作为撤回正文。把待复核凭据绑到同账号、同侧、
+// 首次通知时已在场的唯一完整原件。既不能靠它还原原句，也不写进原始撤回集。
+export function recallWindowProof(dir, { account, key, id, side, at, expected }) {
+  try {
+    if (!Number.isSafeInteger(at) || at <= 0 || !['self','peer'].includes(side)) return '';
+    const claim = { qq_scope: account, conversation_key: key, recalled_message_id: id,
+      source: 'qq_friend_recall_' + side, recalled_at: new Date(at).toISOString() };
+    const target = noteTarget(claim);
+    if (!target) return '';
+    const match = resolveNoteReceipts(dir, [claim], readInboxAccess(dir), () => false, true).get(target.ref);
+    if (!match || (expected !== undefined && match.hash !== expected)) return '';
+    // 同号、同文仍可能是另一件。原件身份含平台秒（无平台秒时用入箱时间）。
+    return computeTextHash(JSON.stringify(['window-proof-v1', target.ref, at, match.identity]));
+  } catch { return ''; }
+}
+
+// 只把本次效果带到另一个受控步骤，不公开原件、账号、消息号或候选摘要。
+// 与直接的整句真删、独立撤回摘要重合时，后两者仍足以保护引文。
+function readNoteProof(dir, drop, archived = false) {
+  const { recalledPath, purgeBarriersPath } = sovereigntyPathsFor(dir);
+  const stamps = () => [null, ...[purgeBarriersPath, recalledPath].map(file => sourceVersion(file, { digest: true }))];
+  const before = stamps();
+  const state = loadSovereigntyState({ purgeBarriersPath, recalledPath }, before);
+  if (state.warnings.length) throw Error('引文保护账本校验有误。请保留两边原件，核对真删与撤回记录后重试。');
+  const access = readInboxAccess(dir, archived);
+  const incoming = additionalNotices(state, access.notices);
+  const active = state.recalls.concat(incoming);
+  const held = resolveNoteReceipts(dir, active, access, drop);
+  if (!isDeepStrictEqual(before, stamps())) throw Error('核对期间引文依据已变');
+  return { held, state, incoming, limits: access.limits };
+}
+
+function independentQuote(state, hash) {
+  return state.wholeNoteTexts?.has(hash) || state.recalledHashes.has(hash);
+}
+
+export function protectNoteReceipts(dir) {
+  const { held, state } = readNoteProof(dir);
+  for (const [ref, hash] of held) if (independentQuote(state, hash)) held.delete(ref);
+  if (!held.size) return null;
+  return (next, { drop, barriers } = {}) => {
+    const after = readNoteProof(next, drop);
+    for (const [ref, hash] of held) {
+      if (after.held.get(ref) !== hash && !independentQuote(after.state, hash) && !barriers?.wholeNoteTexts?.has(hash)) return false;
+    }
+    return true;
+  };
+}
+
+// 仅检查同一次日备的候选。孤立的旧限制不能单独证明新分支有一条可被误用的原话。
+export function inboxNoticeCheck(candidate) {
+  let current, keys, uncertain = false;
+  const protectedKeys = new Set(), noNotices = new Set();
+  function inspect(text, recorded, hash) {
+    const notices = [], lines = text.split(/\r?\n/);
+    const restricted = limitedRows(lines, true, notices);
+    if (restricted.length) for (const line of lines) {
+      if (!line.trim()) continue;
+      const item = JSON.parse(line);
+      if ((item.eventKind && item.eventKind !== 'message') || !restrictedInboxMessage(item)) continue;
+      // 损坏的长信或发送标记也可能只能留原件，不能据此给修正过的新件追加权限限制。
+      const domain = explicitInboxDomain(item);
+      const marked = item.sensitive || item.shielded || item.purged || item.recalled ||
+        item.recalledAt || item.recalled_at || (domain && domain !== 'shared_with_owner');
+      const key = marked && originalKey(item);
+      if (key) protectedKeys.add(key);
+      else uncertain = true;
+    }
+    if (!notices.length) {
+      if (hash) noNotices.add(hash);
+      return true;
+    }
+    const paired = new Set(recorded.map(recallKey));
+    if (!keys) {
+      current ??= restrictionsFor(candidate);
+      keys = new Set([...current.keys, ...current.state.recalls.map(recallKey)]);
+    }
+    return notices.every(row => paired.has(recallKey(row)) || keys.has(recallKey(row)));
+  }
+  // 只有旧账没有引文目标、改卷逐件核过无通知、同卷在候选中也已核空，才可免读整套。
+  // 缓存未命中、版本变化或存在任何通知，都回到同日整套核验。
+  function needsQuotes(recorded, changed, common) {
+    return recorded.some(noteTarget) || changed.some(hash => !noNotices.has(hash)) ||
+      common.some(([file, version]) => emptyLimitVersions.get(file)?.version !== version);
+  }
+  // 每次只接收经本日清单核对的一整套卷，不把两个日期拼成一份证明。
+  // 即使账和通知一字没动，唯一的被引原件也可能已经丢失或换成另一条。
+  function preservesQuotes(tapes, recorded) {
+    const notices = new Map();
+    const lines = tapes.map(text => text.split(/\r?\n/));
+    for (const volume of lines) {
+      const extra = [];
+      limitedRows(volume, true, extra);
+      for (const row of extra) notices.set(noticeProofKey(row), row);
+    }
+    const records = recorded.concat(additionalNotices({ recalls: recorded }, notices));
+    const { targets, byId } = receiptTargets(records);
+    if (!targets.size) return true;
+    const found = new Map();
+    for (const volume of lines) {
+      for (const [ref, match] of scanCandidates(volume, byId)) addCandidate(found, ref, match);
+    }
+    const holds = receiptHolds(targets, found);
+    if (!holds.size) return true;
+    current ??= restrictionsFor(candidate);
+    return carriesQuotes(holds, current);
+  }
+  function permits(tapes) {
+    const matched = [], limits = [];
+    for (const text of tapes) {
+      const rows = text.split(/\r?\n/).filter(s => s.trim()).map(s => JSON.parse(s));
+      for (const limit of limitedRows(rows, true)) limits.push(limit);
+      for (const item of rows) {
+        if (rawOnlyMessage(item) || !protectedKeys.has(originalKey(item))) continue;
+        matched.push({ messageId: item.messageId ?? item.message_id, conversationKey: conversationOf(item),
+          qqScope: accountScopeOf(item) });
+      }
+    }
+    // 候选另一卷上的限制仍能保护未标副本。完全没有这封信也不要求把它写回来。
+    const policy = sourceLimits(limits);
+    return matched.every(item => policy?.blocks(item));
+  }
+  return { inspect, permits, needsQuotes, preservesQuotes, get pending() { return protectedKeys.size > 0; }, get uncertain() { return uncertain; } };
+}
+
+export function inboxBackupScope(dir, { archived = false } = {}) {
+  const { keys, quotes, pairable } = restrictionsFor(dir, archived);
+  for (const [ref, hash] of quotes) keys.add(computeTextHash(JSON.stringify(['note-receipt-v1', ref, hash])));
+  return { version: keys.size ? computeTextHash([...keys].sort().join('|')) : '',
+    canPair: pairable && keys.size > 0 };
+}
+
+export function inboxRestrictionVersion(dir, options) {
+  return inboxBackupScope(dir, options).version;
+}
+
+// 比较实际保护。旧原件消失时，一条仅有编号的记录不能填上它的空缺。
+export function preservesInboxRestrictions(previous, candidate, { archived = false } = {}) {
+  const prior = restrictionsFor(previous, archived);
+  if (!prior.keys.size && !prior.quotes.size && !prior.state.recalls.length) return true;
+  const next = restrictionsFor(candidate);
+  for (const row of next.state.recalls) next.keys.add(recallKey(row));
+  for (const row of prior.state.recalls) if (!next.keys.has(recallKey(row))) return false;
+  for (const key of prior.keys) if (!next.keys.has(key)) return false;
+  return carriesQuotes(prior.quotes, next);
+}
+
+// 手记没有逐句平台编号。和整栏完全同文时一样，只对这一次阅读从严；
+// 引文待核允许她另写一版，不能据此改掉原文或跨越收件限制。也不把收起本子当作解封原信。
+export function noteQuoteFilter(state) {
+  const restricted = inboxLimits.get(state)?.textHashes;
+  const { wholeNoteTexts, recalledHashes } = state;
+  const receipts = noteReceipts.get(state);
+  if (!wholeNoteTexts?.size && !recalledHashes?.size && !restricted?.size && !receipts?.size) return null;
+  const limited = h => wholeNoteTexts?.has(h) || recalledHashes?.has(h) || restricted?.has(h) || receipts?.has(h);
+  // 精确撞到一枚重想词不证明整条手记来自那封信。只收窄可分开的词。
+  // 不借这个分支放宽真删、原件访问限制或恰好等于另一栏的整句。
+  const recalledCue = field => {
+    if (!recalledHashes?.size || !field) return false;
+    const hash = computeTextHash(field);
+    return recalledHashes.has(hash) && !state.purgedHashes.has(hash) && !restricted?.has(hash);
+  };
+  const held = (field, part) => (part === 'cue' && recalledCue(field)) || hasQuotedText(field, limited, receipts);
+  return { held, recalledCue };
+}
+
+// 整包换读者时也查候选里的收件通知。撤回可能只成功写入了其中一处。
+// 不读取或渲染她的手记，不把正文或索引交给恢复调用者。
+export function needsNoteQuoteReader(dir) {
+  const { purgeBarriersPath, recalledPath } = sovereigntyPathsFor(dir);
+  const stamp = () => [null, ...[purgeBarriersPath, recalledPath].map(file => {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) throw Error('引文限制并非本地文件');
+    return sourceVersion(file, { digest: true });
+  })];
+  const before = stamp();
+  const state = loadSovereigntyState({ purgeBarriersPath, recalledPath }, before);
+  if (state.warnings.length) throw Error('引文限制无法核对');
+  const access = readInboxAccess(dir);
+  const { limits, notices } = access;
+  const matches = resolveNoteReceipts(dir, state.recalls.concat([...notices.values()]), access);
+  if (!isDeepStrictEqual(before, stamp())) throw Error('核对期间引文限制已变');
+  return Boolean(matches.size || state.wholeNoteTexts?.size || state.recalledHashes.size || limits?.textHashes.size ||
+    [...notices.values()].some(row => row.text_hash));
 }
 
 export function inboxReadPolicy(state, lines = []) {
@@ -631,6 +1169,47 @@ export function attachClippedSources(dir, state, turns) {
   bindOldSources(dir, state);
 }
 
+// 旧暂存未记全文摘要。刚好到截断边界的记录可能是完整原话，也可能只剩前缀。
+// 只认本次目录的同一账号、会话、发言凭据与前缀。缺原件时保留现场，不把前缀封成新事件。
+export function stagedPurgeMatches(dir, state, turns) {
+  const removed = new Set(), waiting = new Map();
+  if (!state.purgedHashes.size) return removed;
+  for (const turn of turns) {
+    const edge = [599, 600].includes(turn.text.length);
+    // 只有截断边界本身命中时，先核完整原件。独立编号足够时不要求原件仍在。
+    if (isPurged(edge ? { ...turn, text: '' } : turn, state)) { removed.add(turn); continue; }
+    if (!edge || turn.text_hash || turn.original_text_hash) continue;
+    const key = oldKey(accountScopeOf(turn), conversationOf(turn), turn.ref);
+    if (!waiting.has(key)) waiting.set(key, []);
+    waiting.get(key).push(turn);
+  }
+  if (!waiting.size) return removed;
+  const found = new Map();
+  const fail = () => { throw Error('暂存旧长句的来源无法核对，请保留现场并补齐原始收件后重试。'); };
+  const before = inboxVersions(dir);
+  for (const [file, version] of before) for (const line of readMemoryLines(file, version)) {
+    if (line === null) fail();
+    if (!line.trim()) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { fail(); }
+    if (typeof row?.text !== 'string' || row.text.trim().length < 599) continue;
+    for (const ref of receiptRefs(row)) {
+      const key = oldKey(accountScopeOf(row), conversationOf(row), ref);
+      if (!waiting.has(key)) continue;
+      const body = row.text.trim(), hash = computeTextHash(body);
+      if (found.has(key) && found.get(key) !== hash) fail();
+      found.set(key, hash);
+      for (const turn of waiting.get(key)) {
+        if (sliceHead(body, 600) !== turn.text) fail();
+        if (isPurged(row, state)) removed.add(turn);
+        else if (isPurged(turn, state)) fail();
+      }
+    }
+  }
+  if (found.size !== waiting.size || JSON.stringify(inboxVersions(dir)) !== JSON.stringify(before)) fail();
+  return removed;
+}
+
 function bindOldSources(dir, state) {
   if (oldSources.has(state)) return;
   const versions = inboxVersions(dir);
@@ -644,16 +1223,18 @@ function bindOldSources(dir, state) {
       const item = JSON.parse(line);
       if (typeof item?.text !== 'string' || (item.eventKind && item.eventKind !== 'message')) continue;
       const text = item.text.trim();
-      if (text.length <= 600) continue;
+      if (text.length < 599) continue;
       const time = item.at ?? item.createdAt;
       const at = typeof time === 'number' ? time : Date.parse(String(time));
       if (!Number.isFinite(at)) continue;
       const scope = accountScopeOf(item);
       const conv = String(item.conversationKey ?? (item.private === true ? 'private' : 'unknown'));
-      const body = `${at}|${item.senderId ?? ''}|${item.isSelf === true ? 1 : 0}|${text}`;
-      const hash = computeTextHash(text);
-      index.set(oldKey(scope, conv, dialogueRef(scope, conv, item.messageId, body)), hash);
-      if (!scope) index.set(oldKey('', conv, 'msg:' + crypto.hash('sha256', body, 'hex').slice(0, 20)), hash);
+      const prefix = sliceHead(text, 600), hash = computeTextHash(text);
+      for (const ref of receiptRefs({ ...item, at, conversationKey: conv })) {
+        const id = oldKey(scope, conv, ref, prefix);
+        if (index.has(id) && index.get(id) !== hash) throw Error('旧长句的来源不唯一');
+        index.set(id, hash);
+      }
     }
     if (JSON.stringify(inboxVersions(dir)) !== key) throw Error('长句来源核对期间发生变化');
     if (inboxSnapshots.size >= 4) inboxSnapshots.delete(inboxSnapshots.keys().next().value);
@@ -805,6 +1386,7 @@ function legacyFragmentHit(record, hashes, accepts) {
 export function memoryIdsOf(row) {
   return [row?.id, row?.trace_id].filter(nonEmptyString).map(id => id.trim());
 }
+export { parentIds as memoryParentIdsOf };
 function parentIds(row) {
   return [
     row?.provenance?.judgment_source?.id, row?.judgmentSource?.id, noteOf(row)?.id,
@@ -856,6 +1438,25 @@ export function visibilityStateCurrent(state, dir = '') {
     return bound.authority === authoritySnapshot(bound.dir) && bound.version === inboxVersion(bound.dir) &&
       sourceStamps(bound.dir).every((stamp, i) => stamp === bound.sources[i]);
   } catch { return false; }
+}
+
+// 只用于已过各自读权核验的自动唤醒草稿。不替代逐项审读，也不供取证和签名复用。
+// 另一个会话的正常来信也会更换收件版本。只有三份原件及所有控制账本都没改，
+// 且把新收件连同旧指针重新折叠后可见范围仍然相同，才继续用本次草稿。
+export function wakeVisibilityCheck(dir) {
+  let state = loadSovereigntyForMemoryDir(dir);
+  const first = receiptSnapshots.get(state);
+  if (!first || state.warnings.length) return null;
+  return () => {
+    if (visibilityStateCurrent(state, dir)) return true;
+    const next = loadSovereigntyForMemoryDir(dir);
+    const current = receiptSnapshots.get(next);
+    if (!current || next.warnings.length || first.dir !== current.dir || first.authority !== current.authority ||
+        first.sources.some((version, i) => version !== current.sources[i]) ||
+        visibilityFingerprint(state) !== visibilityFingerprint(next) || !visibilityStateCurrent(next, dir)) return false;
+    state = next;
+    return true;
+  };
 }
 
 // 旧段没有逐句结构。收件缺失时，只用候选整句的摘要收窄读权，绝不据此标说话人、
@@ -1029,7 +1630,10 @@ function traceJoinedSources(dir, state, inboxBefore) {
         if (state.targets.get(row.trace_id)?.shielded) for (const key of keys) shieldedKeys.add(key);
       },
     });
-    for (const row of dialogues) protect(views.get(row) ?? row, memoryIdsOf(row));
+    for (const row of dialogues) {
+      if (unresolvedPurgeClip(row, state)) purged.add(row.trace_id);
+      protect(views.get(row) ?? row, memoryIdsOf(row));
+    }
     for (const key of shieldedKeys) for (const id of byMessage.get(key) ?? []) shielded.add(id);
     for (const key of purgedKeys) for (const id of byMessage.get(key) ?? []) purged.add(id);
     if (versions().some((v, i) => v !== before[i])) throw new Error('记忆来源核对期间发生变化');
@@ -1103,10 +1707,15 @@ function matchesSource(record, state) {
   const row = rawRecord(record);
   const conversation = conversationOf(row);
   const recalls = state.recalls ?? [];
-  const hit = (id, hash, scope = conversation, account = accountScopeOf(row)) => {
-    // 两端均能证明归属时才排除异号记录。旧证据不够完整，仍按原有可见性保护处理。
-    const applies = (r) => (!scope || !r.conversation_key || r.conversation_key === scope)
-      && (!account || !accountScopeOf(r) || accountScopeOf(r) === account);
+  const hit = (id, hash, scope = conversation, account) => {
+    // 只在编号或摘要确实命中时解析归属。旧件一端缺失时仍保守保护，
+    // 不把空账号（归属不明）替换成当前账号。
+    const applies = r => {
+      if (scope && r.conversation_key && r.conversation_key !== scope) return false;
+      const owner = account === undefined ? accountScopeOf(row) : account;
+      const source = accountScopeOf(r);
+      return !owner || !source || source === owner;
+    };
     const ref = archiveMessageId(id);
     if (ref && ids?.has(ref)) {
       const matches = recalls.filter((r) => r.recalled_message_id === ref);
@@ -1116,7 +1725,12 @@ function matchesSource(record, state) {
     const same = recalls.filter((r) => r.text_hash === hash);
     return !same.length || same.some((r) => applies(r) && (!ref || !r.recalled_message_id));
   };
-  if (hashes?.size && noteHashHit(record, h => hit('', h))) return true;
+  if (hashes?.size && noteOf(record)) {
+    const applies = h => hit('', h);
+    if (noteHashHit(record, applies) || heldNoteTrace(record, applies)) return true;
+  }
+  const receipts = noteReceipts.get(state);
+  if (receipts && heldNoteTrace(record, h => receipts.has(h), receipts)) return true;
   const direct = row?.messageId ?? row?.message_id;
   const hasHit = (field, id, scope, account) => field && (hit(id, field.text_hash, scope, account)
     || (field.original_text_hash && hit(id, field.original_text_hash, scope, account)));
@@ -1362,6 +1976,7 @@ export function createVisibilityGate(state = emptySovereigntyState()) {
     const { channel, origin } = normalizeContext(context);
     const unsealed = origin === 'her_explicit_unseal';
     if (blockedByPurge(record, state)) return false;
+    if (state.wholeNoteTexts?.size && heldNoteTrace(record, h => state.wholeNoteTexts.has(h))) return false;
     if (limits.blocks(record)) return false;
     if (!unsealed && isRecalled(record, state)) return false;
     if (!unsealed) {
@@ -1416,18 +2031,51 @@ export function sovereigntyPathsFor(memoryDir) {
   };
 }
 
+// 只用于本人辨认或放回，以及覆盖前核实本机旧整页（仅返回是否相同）。先在这次读批次里撤掉
+// 精确命中的那一项，再从原件重新派生全部限制。严禁借显式解封跳过其他撤回。
+export function checkShelvedBelief(memoryDir, id, eventId) {
+  if (!/^bel_[a-f0-9]{12}$/.test(id) || !/^sv_bel1_[a-f0-9]{64}_[a-f0-9]{24}$/.test(eventId)) return null;
+  const state = loadMemoryRules(memoryDir, (s, version) => {
+    const file = sovereigntyPathsFor(memoryDir).sovereigntyPath;
+    const { rows, warnings } = readJsonlWithWarnings(file, SOVEREIGNTY_FILE, version);
+    const events = rows.filter(r => r.value.target_id === id && r.value.op === 'set_shield');
+    const event = events.at(-1)?.value;
+    if (warnings.length || event?.event_id !== eventId || event.origin !== 'her' ||
+        event.value !== true || event.scope !== DEFAULT_SHIELD_SCOPE || event.message_keys !== undefined ||
+        events.slice(0, -1).some(r => !(Date.parse(r.value.at) < Date.parse(event.at))) ||
+        s.targets.get(id)?.shielded !== true) throw Error('无法核对该次收起');
+    s.targets.set(id, { ...s.targets.get(id), shielded: false });
+  });
+  if (state.warnings.length || !visibilityStateCurrent(state, memoryDir)) return null;
+  const gate = createVisibilityGate(state);
+  return {
+    visible: row => row?.id === id && row.noteSource?.id === id &&
+      gate.isVisible(row, { channel: 'internal', origin: 'system' }),
+    fresh: () => visibilityStateCurrent(state, memoryDir),
+  };
+}
+
 /** 按记忆目录折叠主权状态（文件不存在 → 空状态，老角色零影响）。 */
 export function loadSovereigntyForMemoryDir(memoryDir) {
+  return loadMemoryRules(memoryDir);
+}
+
+function loadMemoryRules(memoryDir, adjustBelief) {
   if (!memoryDir) return emptySovereigntyState();
   try {
     const authority = authoritySnapshot(memoryDir);
-    const state = loadSovereigntyState(sovereigntyPathsFor(memoryDir), JSON.parse(authority));
-    const { limits, notices, before } = readInboxAccess(memoryDir);
-    if (limits) inboxLimits.set(state, limits);
+    const versions = JSON.parse(authority);
+    const state = loadSovereigntyState(sovereigntyPathsFor(memoryDir), versions);
+    if (adjustBelief) adjustBelief(state, versions[0]);
+    const access = readInboxAccess(memoryDir);
+    const { limits, notices, before } = access;
     if (notices.size) {
-      for (const row of state.recalls) notices.delete(recallKey(row));
-      absorbRecalledMessages(state, [...notices.values()].map((value, i) => ({ line: i + 1, value })), 'inbox');
+      const added = additionalNotices(state, notices);
+      absorbRecalledMessages(state, added.map((value, i) => ({ line: i + 1, value })), 'inbox');
     }
+    const matches = resolveNoteReceipts(memoryDir, state.recalls, access);
+    if (matches.size) noteReceipts.set(state, new Set(matches.values()));
+    if (limits) inboxLimits.set(state, limits);
     const sources = sourceStamps(memoryDir);
     traceJoinedSources(memoryDir, state, before);
     if (authoritySnapshot(memoryDir) !== authority) throw Error('核对来源时权限已变');
@@ -1440,6 +2088,44 @@ export function loadSovereigntyForMemoryDir(memoryDir) {
     state.warnings.push({ file: SOVEREIGNTY_FILE, line: 0, reason: 'load_failed' });
     return state;
   }
+}
+
+// 仅供桥接恢复已知撤回编号。权限快照不完整时，完整行仍能增加遮挡，绝不能凭它放行读取。
+export function loadRecallMask(dir) {
+  const state = loadSovereigntyForMemoryDir(dir);
+  if (!state.warnings.some(w => w.reason === 'load_failed')) return state.recalls;
+  const mask = [];
+  const ledger = sovereigntyPathsFor(dir).recalledPath;
+  const collect = file => {
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+    const version = sourceVersion(file, { digest: true });
+    const verified = [];
+    for (const line of readMemoryLines(file, version)) {
+      if (!line) continue;
+      let raw;
+      try { raw = JSON.parse(line); } catch { continue; }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const row = file === ledger ? raw : inboxRecall(raw);
+      if (!row?.recalled_message_id || checkRecallRow(row)) continue;
+      // 不把损坏的范围降成无账号或全局撤回。
+      const scope = accountScopeOf(raw);
+      if ([raw.qqScope, raw.qq_scope, raw.payload?.qq_scope].some(v => v != null && v !== scope)) continue;
+      // 只从已核完的账本行带回有限的方向；另一卷缺尾不应让同号对侧变成撤回人。
+      const source = typeof row.source === 'string' &&
+        /^qq_friend_recall_(?:self|peer|unknown)(?:_unverified)?$/.test(row.source) ? row.source : '';
+      verified.push({ qq_scope: scope, conversation_key: conversationOf(row),
+        ...(source && { source }), recalled_message_id: archiveMessageId(row.recalled_message_id) });
+    }
+    // 迭代到末尾才完成内容版本核对。读取中换件时丢弃本文件，保留其它已核对的来源。
+    if (sourceVersion(file, { digest: true }) === version) for (const row of verified) mask.push(row);
+  };
+  try { collect(ledger); } catch { /* 账本不可读，仍核对收件提示。 */ }
+  try {
+    for (const file of inboxSources(dir)) {
+      try { collect(file); } catch { /* 只接受独立核完的文件。 */ }
+    }
+  } catch { /* 月档目录不可枚举时仍保留账本及两份活动件中的限制。 */ }
+  return mask;
 }
 
 function fileDigest(file) {
@@ -1479,8 +2165,10 @@ export function visibilityFingerprint(state) {
   const values = (set) => [...(set ?? [])];
   return crypto.createHash('sha256').update(JSON.stringify([
     values(state.targets), values(state.purgedIds), values(state.purgedHashes),
+    ...(state.wholeNoteTexts?.size ? [values(state.wholeNoteTexts).sort()] : []),
     values(state.purgedMessageKeys), values(state.shieldedMessageKeys),
     values(state.recalledIds), values(state.recalledHashes), state.recalls, state.warnings,
+    ...(noteReceipts.has(state) ? [values(noteReceipts.get(state)).sort()] : []),
     inboxLimits.get(state)?.version, values(joinedSources.get(state)?.restricted), values(joinedSources.get(state)?.shielded),
     values(joinedSources.get(state)?.purgedKeys), values(joinedSources.get(state)?.shieldedKeys),
     values(oldSources.get(state)), values(joinedSources.get(state)?.purged), values(joinedSources.get(state)?.recalled), values(joinedSources.get(state)?.roots),

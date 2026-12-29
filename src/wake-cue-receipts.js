@@ -10,7 +10,8 @@ const textKey = text => typeof text === 'string' && text.length
   ? createHash('sha256').update(text, 'utf16le').digest('hex') : '';
 
 export const recallTextKey = textKey;
-const header = '【脑海里闪过的】';
+export const RECALL_SECTION_TITLE = '【程序检索片段】';
+const header = RECALL_SECTION_TITLE;
 function blockKey(text) {
   if (typeof text !== 'string') return '';
   const start = text.indexOf(header);
@@ -81,6 +82,7 @@ export function createWakeCueReceipts({ current, shown, now = Date.now, ttlMs = 
   function begin({ sessionId, key, token, dir, account, originalAccount, items, text }) {
     if (!items.length) return null;
     const r = { id: randomUUID(), sessionId, key, token, dir, items, until: now() + ttlMs };
+    if (items.some(item => item.kind === 'selfSchedule')) r.scheduleText = textKey(text);
     if (items.some(item => item.kind === 'recall')) r.recallText = textKey(text);
     if (items.filter(item => item.kind === 'recall' && !item.queryOnly).length === 1) {
       r.reader = readerKey({ sessionId, key, token, dir, account, originalAccount });
@@ -91,11 +93,12 @@ export function createWakeCueReceipts({ current, shown, now = Date.now, ttlMs = 
     waiting.set(r.id, r);
     return r.id;
   }
-  function response(id, accepted) {
+  function response(id, accepted, explicit = false) {
     const r = waiting.get(id);
     if (!r) return;
     if (!accepted) return forget(r);
     r.accepted = true;
+    if (!explicit) delete r.scheduleText;
     settle(r);
   }
   function event(sessionId, frame) {
@@ -126,6 +129,12 @@ export function createWakeCueReceipts({ current, shown, now = Date.now, ttlMs = 
     if (!r || r.sessionId !== sessionId || !Number.isSafeInteger(r.turn)
       || (frame.data?.turn != null && frame.data.turn !== r.turn)) return;
     if (r.admitted) return;
+    // 同号重连补证只认先明确受理、再逐字回显的本轮输入。缺文、混合或乱序不放宽原绑定。
+    if (r.accepted && r.scheduleText && frame.data.role === 'user' && frame.data.turn === r.turn &&
+        Array.isArray(frame.data.content) && frame.data.content.length === 1 &&
+        frame.data.content[0]?.type === 'text' && textKey(frame.data.content[0].text) === r.scheduleText) {
+      r.items = r.items.map(item => item.kind === 'selfSchedule' ? { ...item, confirmedEcho: true } : item);
+    }
     if (r.recallText !== undefined) {
       const body = frame.data?.content;
       const first = Array.isArray(body) && body[0];

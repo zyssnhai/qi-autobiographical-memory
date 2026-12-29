@@ -24,7 +24,8 @@ import { appendGist, gistReader, GISTS_FILE, readGists } from './memory-gist.js'
 import { computeTextHash, readTracesWithIntegrityCheck, recordBodyText } from './memory-trace.js';
 import { traceIndex, traceSource } from './memory-source-cache.js';
 import { CONFLICT_BUFFER_FILE, advanceConflictCycle, conflictPair, readConflicts } from './memory-conflict-buffer.js';
-import { createVisibilityGate, loadSovereigntyForMemoryDir } from './memory-sovereignty.js';
+import { openPromptView } from './memory-prompt-view.js';
+import { createVisibilityGate, loadSovereigntyForMemoryDir, visibilityStateCurrent } from './memory-sovereignty.js';
 import { CONCEPTS_FILE, conceptAsRecord, readConcepts } from './memory-concepts.js';
 import { hasHerJudgment, readJudgmentHistory } from './memory-judgments.js';
 import { DEFAULT_CAPACITY, isLongTerm, isProtected } from './memory-capacity.js';
@@ -34,6 +35,7 @@ import { chaptersNeedAttention } from './memory-chapters.js';
 export const WRITER_LOCK_FILE = '.writer.lock';
 export const CONSOLIDATION_STATE_FILE = '.consolidation-state.json';
 export const WRITER_LOCK_STALE_MS = 5 * 60 * 1000;
+const CHAPTER_CUE_TEXT = '这段时间的日子还没分过章节。想分的话，memory_chapter suggest 能看到按时间断层切的候选——名字由你起，不想分也没关系。';
 const INTERNAL = Object.freeze({ channel: 'internal', origin: 'system' });
 const FUTURE_RE = /(明天|后天|下周|下个月|以后|将来|约好|说好|打算|计划|准备|要去|到时候|周[一二三四五六日天]|星期[一二三四五六日天])/u;
 /** 长期 / 周期性人生约定：不应因为 14 天没编辑就被当成「陈旧承诺」反复催促。 */
@@ -153,6 +155,26 @@ export function withMemoryWriterLock(dirOrCharacter, fn, options = {}) {
     return { acquired: true, skipped: false, result: fn() };
   } finally {
     release();
+  }
+}
+
+/**
+ * 手记的最后核对与同步发起必须排在同一侧。读取未通过、无法独占或对方先到时
+ * 返回 null。只拿到调用方的返回值就释放，即使它是 Promise 也不等待回执。
+ * 已开始的调用哪怕报错也不能声称从未发生。它的受理情况交给原入口判断。
+ */
+export function startNoteDispatch(memoryDir, current, begin) {
+  let started = false;
+  try {
+    const run = withMemoryWriterLock(memoryDir, () => {
+      if (current() !== true) return null;
+      started = true;
+      return { value: begin() };
+    }, { owner: 'note.dispatch' });
+    return run.result ?? null;
+  } catch (error) {
+    if (started) throw error;
+    return null;
   }
 }
 
@@ -362,7 +384,7 @@ export function runQuietConsolidation({
     if (!(Number.isFinite(lastChapterAt) && now - lastChapterAt < 14 * 86_400_000) && chaptersNeedAttention(dir, { now })) {
       const cue = {
         kind: 'chapter_suggest',
-        text: '这段时间的日子还没分过章节。想分的话，memory_chapter suggest 能看到按时间断层切的候选——名字由你起，不想分也没关系。',
+        text: CHAPTER_CUE_TEXT,
       };
       if (reflections.length < 2) reflections.push(cue);
       else chapterCue = cue;
@@ -392,6 +414,43 @@ export function runQuietConsolidation({
   return { ...out, skipped: false };
 }
 
+// 角色内整理不按 QQ 登录分册。只有在要把提示交给具体私聊时才核对当前读者。
+// 和程序检索共用同批热卡、全档和原迹，不能凭整理文件里的编号或旧摘句放行。
+function readCueSources(dir, scope, gate) {
+  if (scope === undefined) {
+    // 仅供本机内部复核，不能拿这个结果拼进外部会话。
+    const file = path.join(dir, 'traces.jsonl');
+    return { index: traceSource(file)?.incomplete ? null : traceIndex(file), available: r => gate.isVisible(r, INTERNAL), countable: () => true };
+  }
+  const { ownerPrivateKey, account, originalAccount } = scope;
+  const view = openPromptView(dir, { ownerPrivateKey, account, originalAccount });
+  if (!view) return null;
+  const { byId: index, context } = view;
+  const available = r => {
+    if (!gate.isVisible(r, context)) return false;
+    if (r.provenance?.source_type !== 'first_hand_dialogue') return true;
+    const { payload: p, provenance } = r;
+    if (!p || p.conversation_key !== ownerPrivateKey || (provenance.channel !== undefined && provenance.channel !== ownerPrivateKey)
+        || r.privacy_domain !== 'shared_with_owner' || p.private_dialogue !== undefined) return false;
+    if ([r.qqScope, r.qq_scope, p.qqScope].some(v => v !== undefined && v !== p.qq_scope)) return false;
+    return p.qq_scope === undefined ? account === originalAccount : p.qq_scope === account;
+  };
+  let local;
+  const countable = ({ existing, incoming }) => {
+    if (!available(existing)) return false;
+    if (gate.isVisible(incoming, context)) return true;
+    // 手工登记的转述没有会话字段。只在原登录、原件同属当前私聊时计数，
+    // 仍查标敏和依赖。不能借这个分支展示正文，也不能把旧登录标签当成空白。
+    if (account !== originalAccount || incoming.provenance?.source_type !== 'external_hearsay' ||
+        [incoming, incoming.payload].some(row => ['qq_scope', 'qqScope', 'conversation_key', 'conversationKey']
+          .some(k => Object.hasOwn(row ?? {}, k)))) return false;
+    local ??= openPromptView(dir, { ownerPrivateKey });
+    return local?.byId === index && local?.card === view.card && local?.archive === view.archive &&
+      gate.isVisible(incoming, local.context);
+  };
+  return { index, available, countable };
+}
+
 /**
  * 把最近一次静默期整理留下的线索排成一小段，给她「自己的时间」（独处 / 主动机会）用。
  * 只读：不写状态文件（展示次数由调用方在内存里记）。渲染前现场复核，已经过时的线索不给：
@@ -400,7 +459,8 @@ export function runQuietConsolidation({
  *   · 超过 maxAgeHours 的整理结果整体不给。
  * @returns {{key:string, text:string} | null} key = 这次整理的 lastRunAt（同一次整理的线索共用一个 key）
  */
-export function consolidationCuesBlock(dirOrCharacter, { now = Date.now(), maxAgeHours = 36 } = {}) {
+export function consolidationCuesBlock(dirOrCharacter, { now = Date.now(), maxAgeHours = 36, scope } = {}) {
+  if (scope !== undefined && (!/^[a-f0-9]{64}$/.test(scope?.account) || !/^private:[1-9]\d*$/.test(scope?.ownerPrivateKey))) return null;
   let dir;
   try { dir = memoryDirOf(dirOrCharacter); } catch { return null; }
   const state = readJson(path.join(dir, CONSOLIDATION_STATE_FILE));
@@ -412,25 +472,26 @@ export function consolidationCuesBlock(dirOrCharacter, { now = Date.now(), maxAg
   const sovereignty = loadSovereigntyForMemoryDir(dir);
   if (sovereignty.warnings.length) return null;
   const gate = createVisibilityGate(sovereignty);
-  const file = path.join(dir, 'traces.jsonl');
-  const index = () => traceSource(file)?.incomplete ? null : traceIndex(file);
-  const trace = (id) => {
-    const r = index()?.get(id);
-    return r && !r.epistemic_degraded && gate.isVisible(r, INTERNAL) ? r : null;
-  };
+  let source;
+  if (cues.slice(0, 2).some(c => ['conflict_ready', 'unclaimed_heavy'].includes(c?.kind))) {
+    try { source = readCueSources(dir, scope, gate); } catch { source = null; }
+  }
   let hasChapterLine = false;
   for (const cue of cues.slice(0, 2)) {
     if (cue?.kind === 'conflict_ready') {
+      if (!source?.index) continue;
       const ready = [...readConflicts(path.join(dir, CONFLICT_BUFFER_FILE)).latest.values()]
-        .filter((c) => c.status === 'pending_review' && c.ready_for_her_review
-          && conflictPair(c, index(), gate, INTERNAL)).length;
+        .filter(c => c.status === 'pending_review' && c.ready_for_her_review)
+        .map(c => conflictPair(c, source.index, gate, INTERNAL))
+        .filter(pair => pair && source.countable(pair)).length;
       if (ready) lines.push(`- 有 ${ready} 条听来的说法可能和原先记得的有出入，可以逐份核对（memory_conflict list_ready）。`);
       continue;
     }
     if (cue?.kind === 'unclaimed_heavy') {
       // 老状态可能直接存有摘录。只根据现行原迹重建，不使用旧 text。
-      const r = trace(cue.trace_id);
-      if (!r || (cue.content_hash && cue.content_hash !== r.content_hash) || isTrivialSmallTalk(r)) continue;
+      const r = source?.index?.get(cue.trace_id);
+      if (!r || r.epistemic_degraded || !source.available(r)) continue;
+      if ((cue.content_hash && cue.content_hash !== r.content_hash) || isTrivialSmallTalk(r)) continue;
       const judged = new Set(readJudgmentHistory(dir).flatMap((j) => [j.id, j.target_trace_id].filter(Boolean)));
       if (isTraceClaimed(r, judged, claimedCardEntries(dir, judged))) continue;
       lines.push(`- 最近有一件分量很重的事还没被你认领过：「${clip(recordBodyText(r), 24)}」。`);
@@ -452,15 +513,15 @@ export function consolidationCuesBlock(dirOrCharacter, { now = Date.now(), maxAg
     if (cue?.kind !== 'chapter_suggest' || !chaptersNeedAttention(dir, { now })) continue;
     if (typeof cue.text !== 'string' || !cue.text.trim()) continue;
     hasChapterLine = true;
-    lines.push(`- ${clip(cue.text, 140)}`);
+    lines.push('- ' + CHAPTER_CUE_TEXT);
   }
   if (!hasChapterLine && extraChapter && chaptersNeedAttention(dir, { now }) && typeof extraChapter.text === 'string' && extraChapter.text.trim()) {
-    lines.push(`- ${clip(extraChapter.text, 140)}`);
+    lines.push('- ' + CHAPTER_CUE_TEXT);
   }
-  if (!lines.length) return null;
+  if (!lines.length || !visibilityStateCurrent(sovereignty, dir)) return null;
   return {
     key: state.lastRunAt,
-    text: ['【安静下来时整理出的事】（只是线索，不用回应，也不用现在就做）', ...lines].join('\n'),
+    text: ['【安静下来时整理出的事】（程序选出的线索，不用回应，也不用现在就做）', ...lines].join('\n'),
   };
 }
 

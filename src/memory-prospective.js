@@ -204,11 +204,13 @@ export function prepareProspectiveCue(characterDir, {
   }
   if (!pick) return questionCue(characterDir, incoming, surfaced, pending, recent, now) ?? noCue();
   const trigger = word ? 'cue' : 'time';
-  const why = word ? `他刚提到了「${word}」` : `到了你定的时间（${shortWhen(pick.entry.remind_at)}）`;
+  const why = word ? `来信中匹配到触发词「${word}」` : `提醒时间已到（${shortWhen(pick.entry.remind_at)}）`;
   const note = pick.entry;
   const label = note.status === 'paused' ? '这条仍在暂停，提醒不代表已经恢复。' : '';
-  const text = `【到了想起的】${label}你之前惦记着：「${note.text}」——${why}。`
-    + `提不提、怎么提由你。需要收尾可用 soul_note（${note.section}，id:${note.id}，刚看到第 ${note.version} 版）。`;
+  const text = `【到了想起的】${why}。${label}本子里写过「${note.text}」。`
+    + '不能据此认定条件已满足、事情已办或现在还想提。尊重后来的拒绝、取消或改期。合适时提不提、怎么提由你。'
+    + `可用 soul_note 核对原条目（action=review，section=${note.section}，id=${note.id}，本次看到第 ${note.version} 版）。`
+    + '如需更新或收尾，expected_version 填刚核对的版次。';
   return { text, id: pick.entry.id, trigger, receipt: { kind: 'prospective', key: pick.key, trigger } };
 }
 

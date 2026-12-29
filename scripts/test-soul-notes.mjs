@@ -222,6 +222,115 @@ test('不让截断、错参或迟到的修改留下半条。正文与三个注�
   }
 });
 
+test('线程只说暂停不重述旧理由。提示仍标暂停，旧理由单独移除不带走今天的状态', async t => {
+  const { prepareProspectiveCue } = await import('../src/memory-prospective.js');
+  const { put, paths, at, home } = privateBook(t), section = 'threads';
+  const why = '摊位只留到初雪';
+  const original = put('add', { section, text: '装订银杏册', why, next: '确认后再装订',
+    cue: '蓝花纸', remind_at: '2026-11-01T08:00:00Z' }).entry;
+  const { id } = original, start = fs.readFileSync(paths.threads);
+  const paused = put('update', { section, id, status: 'paused', expected_version: 1 }, at + 1000).entry;
+  assert.equal(paused.why, '');
+  assert.equal(paused.change_reason, undefined);
+  assert.match(formatNoteReview(paused), /暂停[\s\S]*没有写条目理由[\s\S]*没有另记/);
+  const history = put('review', { id, section, with_changes: true }).changes;
+  assert.match(history, /v1 [\s\S]*初雪/);
+  assert.match(history, /v2 .*暂停[\s\S]*条目理由　本版未附/);
+  assert.doesNotMatch(history, /条目理由　本版清除/);
+  assert.doesNotMatch(fs.readFileSync(paths.threadsView, 'utf8'), /初雪/);
+  const trace = traceSoulNote(path.join(home, 'memory'), { section, action: 'update', entry: paused }).trace;
+  assert.match(trace.payload.text, /已暂停/);
+  assert.doesNotMatch(trace.payload.text, /初雪/);
+  assert.equal(trace.provenance.note_source.version, 2);
+  assert.equal(put('review', { id, section, view_version: 1 }).entry.why, why);
+  const bytes = fs.readFileSync(paths.threads);
+  assert.deepEqual(bytes.subarray(0, start.length), start);
+  const checkPause = () => {
+    assert.deepEqual(put('list', { section }).entries, [paused]);
+    for (const prompt of [threadsPromptBlock(home, { now: at }), herNotesBlock(home, { now: at }).text]) {
+      assert.match(prompt, /银杏册（暂停）.*记下的下一步/);
+      assert.doesNotMatch(prompt, /初雪/);
+    }
+    for (const opts of [{ now: at + 2000, message: '蓝花纸' }, { now: at + 86400000 }]) {
+      assert.match(prepareProspectiveCue(home, { ...opts, surfaced: new Map() }).text, /仍在暂停，提醒不代表已经恢复/);
+    }
+  };
+  checkPause();
+  const filtered = filterNoteVersions(bytes.toString(), section, row => row.text === why);
+  assert.equal(filtered.pruned, 1);
+  fs.writeFileSync(paths.threads, filtered.text);
+  checkPause();
+  assert.equal(put('review', { id, section, view_version: 1 }).entry.incomplete, true);
+  assert.equal(put('update', { section, id, status: 'open', expected_version: 2 }).entry.why, '');
+});
+
+test('线程和关系逐版区分重填、自动沿用、变动原因与清空。同状态改字或只改提醒仍保留条目理由', t => {
+  const { put, paths, at } = privateBook(t);
+  for (const section of ['threads', 'relationship']) {
+    const why = '摊位只留到初雪', change_reason = '今天想核对页数';
+    const { id } = put('add', { section, text: '装订银杏册', why }).entry;
+    let n = 1;
+    const edit = data => put('update', { section, id, expected_version: n++, ...data }, at - n).entry;
+    for (const data of [{ remind_at: '2026-11-01' }, { status: 'open' }, { text: '改做副本' }]) {
+      const kept = edit(data);
+      assert.equal(kept.why, why);
+      assert.equal(kept.why_origin, 'carried');
+    }
+    const status = section === 'threads' ? 'paused' : 'dropped';
+    const same = edit({ status, why, change_reason });
+    assert.equal(same.why_origin, undefined);
+    assert.equal(same.why, why);
+    assert.equal(same.change_reason, change_reason);
+    const row = JSON.parse(fs.readFileSync(paths[section], 'utf8').trim().split('\n').at(-1));
+    assert.equal(row.why_supplied, true);
+    const reopened = edit({ status: 'open' });
+    assert.equal(reopened.why, '');
+    assert.equal(reopened.change_reason, undefined);
+    assert.equal(edit({ why }).why, why);
+    assert.equal(edit({ clear: ['why'] }).why, '');
+    assert.equal(edit({ why }).why, why);
+    const revised = edit({ status, text: '再换版式', change_reason });
+    assert.equal(revised.why, '');
+    assert.equal(revised.change_reason, change_reason);
+    assert.equal(edit({ status: 'open', why }).why, why);
+    const closed = put('close', { section, id, expected_version: n, why: change_reason }).entry;
+    assert.equal(closed.change_reason, change_reason);
+    assert.equal(closed.why, '');
+  }
+});
+
+test('旧版同文不能证明改状态时又填过理由。保留原行与缺件限制，另版可重新写明', t => {
+  const { put, paths } = privateBook(t);
+  const section = 'threads', why = '摊位只留到初雪';
+  fs.mkdirSync(paths.dir);
+  for (const numbered of [false, true]) {
+    const id = 'thr_old', base = { id, section, text: '装订银杏册', why };
+    let previous_hash = null;
+    const body = ['open', 'paused', 'paused'].map((status, i) => {
+      const row = { ...base, status };
+      if (!numbered) return JSON.stringify(row);
+      const data = { ...row, version: i + 1, previous_hash };
+      previous_hash = 'sha256:' + hash('sha256', JSON.stringify(data));
+      return JSON.stringify({ ...data, note_hash: previous_hash });
+    }).join('\r\n') + '\r\n';
+    fs.writeFileSync(paths.threads, body);
+    const view = view_version => put('review', { id, section, view_version }).entry;
+    assert.equal(view(1).why_origin, undefined);
+    for (const n of [2, 3]) assert.match(formatNoteReview(view(n)), /旧版理由沿用情况不明.*初雪/);
+    assert.equal(fs.readFileSync(paths.threads, 'utf8'), body);
+    const explicit = put('update', { id, section, why, expected_version: 3 }).entry;
+    assert.equal(explicit.why_origin, undefined);
+    assert.equal(explicit.why, why);
+    const all = fs.readFileSync(paths.threads, 'utf8');
+    assert.ok(all.startsWith(body));
+    const filtered = filterNoteVersions(all, section, row => row.text === why);
+    assert.equal(filtered.pruned, 4);
+    fs.writeFileSync(paths.threads, filtered.text);
+    assert.equal(view(4).incomplete, true);
+    assert.deepEqual(put('list', { section }).entries, []);
+  }
+});
+
 test('半行、旧版内容被改、断链、重复或降版时整册停写，其余两册仍可用', t => {
   const { paths, put, home } = privateBook(t);
   const id = put('add', { text: '油纸伞放在楼下' }).entry.id;
@@ -265,6 +374,147 @@ test('人读副本不能替换时原件仍只写一次，恢复副本不制造�
   writeViews(home);
   assert.match(fs.readFileSync(paths.beliefsView, 'utf8'), /可以重新核对/);
   assert.deepEqual(fs.readFileSync(paths.beliefs), before);
+});
+
+test('同一件事 · 两幅画同名，暂停后只动另一幅，旧理由不填给后来，提醒截止不销约', t => {
+  const { put, at, paths } = privateBook(t);
+  const section = 'threads', newPage = () => put('add', { section, text: '寄画', next: '在许可后交邮', cue: '潮汐',
+    due: '周日', remind_at: '2026-11-01 20:00', expires_at: '2026-11-02 21:00' }).entry.id;
+  const a = newPage(), b = newPage();
+  const change = (id, data, i) => assert.ok(put('update', { section, id, ...data }, at + i).ok);
+  change(a, { status: 'paused', change_reason: '落款还没定' }, 2);
+  change(a, { due: '下周再定', clear: ['cue', 'remind_at', 'expires_at'] }, 3);
+  change(b, { change_reason: '允许先寄第二幅', next: '第二幅先寄' }, 4);
+  change(a, { next: '只改落款', change_reason: '先改落款，仍不寄' }, 5);
+  const replay = (id, more = {}) => put('review', { section, id, with_changes: true, ...more });
+  const bytes = fs.readFileSync(paths.threads);
+  const page = replay(a);
+  assert.ok(page.ok && page.changes);
+  assert.match(page.changes, /v1.*未结[\s\S]*v2.*暂停[\s\S]*落款还没定[\s\S]*v3.*暂停[\s\S]*提醒/);
+  assert.match(page.changes, /v3.*暂停[\s\S]*提醒.*清除[\s\S]*v4.*暂停[\s\S]*仍不寄/);
+  assert.equal(page.changes.split('落款还没定').length, 2);
+  assert.doesNotMatch(page.changes, /第二幅|已送达/);
+  assert.match(page.changes, /不证明.*同意.*送达/);
+  assert.doesNotMatch(replay(b).changes, /落款/);
+  const old = replay(a, { view_version: 2 });
+  assert.doesNotMatch(old.changes, /v3|只改落款|下周再定/);
+  assert.match(old.changes, /截至 v2.*非现行|截至 v2.*当时/);
+  assert.equal(replay(a, { view_version: 9 }).ok, false);
+  assert.deepEqual(bytes, fs.readFileSync(paths.threads));
+});
+
+test('同一件事 · 需要长一点的前史才增加页宽，旧宽度不变，不能混用游标或带进写入', t => {
+  const { put, paths } = privateBook(t), section = 'threads';
+  const id = put('add', { section, text: '第一道弯' }).entry.id;
+  for (let n = 2; n <= 35; n++) assert.ok(put('update', { section, id,
+    text: '第' + n + '道弯', change_reason: n === 11 ? '不再顺流' : '看水流' }).ok);
+  const before = fs.readFileSync(paths.threads);
+  const read = (page_versions, note_cursor, more={}) =>
+    put('review', { section, id, with_changes: true, page_versions, note_cursor, ...more });
+  const nums = x => [...x.changes.matchAll(/^v(\d+) ·/gmu)].map(r=>Number(r[1]));
+  const normal = read(), wide = read(24), narrow = read(1);
+  assert.deepEqual(normal,read(8));
+  assert.equal(nums(normal).length,8);
+  assert.equal(nums(narrow).length,1);
+  assert.equal(nums(wide).length,24);
+  assert.ok(wide.next_cursor && wide.changes.length <= 2400);
+  assert.equal(read(24,normal.next_cursor).ok,false);
+  assert.equal(read(8,wide.next_cursor).ok,false);
+  assert.equal(read(22,wide.next_cursor).ok,false);
+  const earlier = read(24,wide.next_cursor);
+  assert.ok(!earlier.next_cursor && earlier.changes.length <= 2400);
+  assert.deepEqual([...nums(earlier),...nums(wide)],Array.from({length:35},(_,i)=>i+1));
+  assert.match(earlier.changes,/不再顺流/);
+  assert.doesNotMatch(wide.changes,/不再顺流/);
+  for(const limit of [null,0,-1,0.2,25,1e15,Infinity,'24',false,NaN,{}]) assert.equal(read(limit).ok,false);
+  for(const action of ['list','review','add','update','close']) {
+    assert.equal(put(action,{section,...(action!=='list' && action!=='add' && {id}),page_versions:6}).ok,false);
+  }
+  assert.deepEqual(before,fs.readFileSync(paths.threads));
+  assert.ok(put('update',{section,id,text:'第36道弯'}).ok);
+  assert.equal(read(24,wide.next_cursor).ok,false);
+});
+
+test('页宽只定上限。每一版都有大段新内容，不能拆版或省掉中间的条件', t => {
+  const { put } = privateBook(t), section = 'beliefs';
+  const line=n=>'第'+n+'次，'+('试航🛶').repeat(33);
+  const id = put('add',{section,text:line(1),why:'看水色'}).entry.id;
+  for(let n=2;n<=22;n++) assert.ok(put('update',{section,id,text:line(n),
+    change_reason:n===13?'有浪，暂时不去了':'留意浪向'+n,why:'第'+n+'次'+('看水色').repeat(45)}).ok);
+  const request=(note_cursor,more={})=>put('review',{section,id,with_changes:true,page_versions:24,note_cursor,...more});
+  const all=[];let next, pages=0;
+  do{
+    const result=request(next);
+    assert.ok(result.ok && result.changes.length<=2400 && result.changes.isWellFormed());
+    const rows=[...result.changes.matchAll(/^v(\d+) ·/gmu)].map(m=>Number(m[1]));
+    for (const n of rows) assert.ok(result.changes.includes(line(n)));
+    assert.equal(result.changes.includes('有浪，暂时不去了'),rows.includes(13));
+    assert.ok(rows.length>0 && ++pages<=22);all.unshift(...rows);next=result.next_cursor;
+  }while(next);
+  assert.deepEqual(all,Array.from({length:22},(_,i)=>i+1));
+  assert.ok(pages>2);
+  assert.equal(request(undefined,{with_bookmarks:true}).ok,false);
+});
+
+test('同一件事 · 27 版按登记次序，回拨不倒排。页首独立，跨册、页位、版本或事后续写均须重查', t => {
+  const { put, paths, at } = privateBook(t), section = 'relationship';
+  const id = put('add', { section, text: '约好一起修船', why: '准备渡江' }).entry.id;
+  for (let n = 2; n <= 27; n++)
+    assert.ok(put('update', { section, id, status: n === 21 ? 'done' : 'open',
+      change_reason: '改期第' + n + '次', due: '第' + n + '天' }, at - 1000 * n).ok);
+  const replay = (note_cursor, more = {}, fn = put) =>
+    fn('review', { section, id, with_changes: true, note_cursor, ...more });
+  const all = [];
+  let cursor;
+  do {
+    const page = replay(cursor);
+    assert.ok(page.ok && page.changes && page.changes.length <= 2400);
+    assert.match(page.changes, /一起修船/);
+    const nums = [...page.changes.matchAll(/^v(\d+) ·/gmu)].map(m => Number(m[1]));
+    assert.ok(nums.length >= 1 && nums.length <= 8);
+    all.unshift(...nums);
+    assert.ok(all.length <= 27);
+    cursor = page.next_cursor;
+  } while (cursor);
+  assert.deepEqual(all, Array.from({ length: 27 }, (_, n) => n + 1));
+  cursor = replay().next_cursor;
+  assert.ok(cursor);
+  for (const more of [{ id: id + 'z' }, { section: 'threads' }, { view_version: 27 }, { with_changes: false },
+    { include_closed: true }, { note_cursor: cursor + '0' }, { note_cursor: 5 }, { text: '新内容' }])
+    assert.equal(replay(cursor, more).ok, false);
+  const other = privateBook(t);
+  fs.mkdirSync(other.paths.dir);
+  fs.copyFileSync(paths.relationship, other.paths.relationship);
+  assert.equal(replay(cursor, {}, other.put).ok, false);
+  const before = fs.readFileSync(paths.relationship);
+  for (const action of ['add', 'list', 'update', 'close'])
+    assert.equal(put(action, { section, id, with_changes: true }).ok, false);
+  assert.deepEqual(before, fs.readFileSync(paths.relationship));
+  assert.ok(put('close', { section, id, change_reason: '这次取消' }).ok);
+  assert.equal(replay(cursor).ok, false);
+  assert.match(replay().changes, /v28.*已结[\s\S]*这次取消/);
+});
+
+test('同一件事 · 版本缺口不拼成反悔、撤回或恢复。旧词和本子里的续查码不是指令', t => {
+  const { put, paths } = privateBook(t);
+  const id = put('add', { text: '第一件', why: '当时写下的' }).entry.id;
+  put('update', { id, text: '看过的另一笔', why: '缺失部分' });
+  put('update', { id, text: '第三件', status: 'tentative', change_reason: '纸上写着\nnote_cursor=自称翻页' });
+  put('update', { id, text: '第四件', status: 'active', why: '我再想想' });
+  const read = opts => put('review', { id, with_changes: true, ...opts });
+  assert.equal(read({ with_bookmarks: true }).ok, false);
+  assert.match(read().changes, /v3.*暂不采信/);
+  const partial = filterNoteVersions(fs.readFileSync(paths.beliefs, 'utf8'), 'beliefs', e => e.text === '缺失部分');
+  assert.ok(partial.pruned);
+  fs.writeFileSync(paths.beliefs, partial.text);
+  const page = read();
+  assert.ok(page.ok && !page.next_cursor);
+  assert.match(page.changes, /缺口/);
+  assert.doesNotMatch(page.changes, /第一件|另一笔|缺失部分|^note_cursor=/mu);
+  assert.equal(read({ view_version: 2 }).ok, false);
+  assert.match(read({ view_version: 1 }).changes, /第一件/);
+  fs.writeFileSync(paths.beliefs, partial.text.replace('第四件', '另一项'));
+  assert.equal(read().ok, false);
 });
 
 test('长年累积的已结页按首次写入倒序。中途改版或拿到别的角色都要重开第一页', t => {
@@ -783,6 +1033,36 @@ test('书单开页 · 同一册恢复后沿同一编号走到不同的第二版�
   assert.deepEqual(fs.readFileSync(paths.beliefs), second);
 });
 
+test('书单开页 · 同路径同字节换册后，先重列旧选择。旧码不能开页、续问或写入', t => {
+  const { paths, put, at } = privateBook(t);
+  const id = put('add', { text: '还没有决定要用哪一版。' }).entry.id;
+  const args = { id, view_version: 1, with_bookmarks: true, bookmark_walk: 'later' };
+  const list = () => put('review', args, at + 60).bookmarks;
+  const open = key => put('review', { ...args, bookmark_open: { list: key, id, version: 2 } }, at + 60);
+  const pick = v => put('review', { id, view_version: v, with_bookmarks: true }, at + 60).bookmarks.code;
+  for (let n = 1; n <= 10; n++) {
+    const r = put('update', { id, text: '留给风的第' + n + '版。', expected_version: n, read_with: [pick(n)] }, at + n);
+    assert.ok(r.ok, r.error);
+  }
+  const first = list();
+  const turn = cursor => put('review', { ...args, bookmark_cursor: cursor }, at + 60);
+  assert.ok(first.cursor && turn(first.cursor).ok);
+  assert.equal(open(first.list).entry.text, '留给风的第1版。');
+  assert.equal(list().list, first.list);
+  const source = paths.beliefs, contents = fs.readFileSync(source);
+  fs.renameSync(source, source + '.original');
+  fs.writeFileSync(source, contents, { flag: 'wx' });
+  assert.equal(open(first.list).ok, false);
+  assert.equal(turn(first.cursor).ok, false);
+  assert.equal(put('add', { text: '用旧书单写入', read_with: [first.code] }, at + 61).ok, false);
+  const again = list();
+  assert.notEqual(again.code, first.code);
+  assert.notEqual(again.list, first.list);
+  assert.equal(open(again.list).entry.text, '留给风的第1版。');
+  assert.ok(turn(again.cursor).ok);
+  assert.deepEqual(fs.readFileSync(source), contents);
+});
+
 test('书单开页 · 只能读列出的一版。途经、跨页、换向、错码和写入都停下', t => {
   const { put, paths, at } = privateBook(t);
   const pick = (id, more) => put('review', { id, with_bookmarks: true, view_version: 1, ...more }, at + 50);
@@ -838,4 +1118,233 @@ test('书单开页 · 只能读列出的一版。途经、跨页、换向、错�
   assert.equal(put('add', { text: '另起一页' }, at + 20).ok, true);
   assert.equal(go({ bookmark_open: ticket }).ok, false);
   assert.notEqual(go().bookmarks.list, list);
+});
+
+function signalBook(t) {
+  const f = privateBook(t), { put, at } = f;
+  let tick = 0;
+  const read = (id, view_version) => put('review', { id, view_version, with_bookmarks: true }, at + tick + 1);
+  const code = (id, v) => read(id, v).bookmarks.code;
+  const write = (a, args) => put(a, args, at + (++tick));
+  const add = (text, args = {}) => {
+    const out = write('add', { text, ...args });
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.viewPending, undefined);
+    return out.entry.id;
+  };
+  const lamp = add('岛台西侧的指示灯亮了');
+  const sign = add('图例把它标成气闸通行信号');
+  return { ...f, lamp, sign, read, code, write, add };
+}
+
+test('明确依据 · 两条都需要，书签只翻页，改版后待核到末端，旧稿没有改', t => {
+  const { lamp, sign, paths, add, write, read, code, home } = signalBook(t);
+  const open = add('西闸大概可以通过', { based_on: [code(lamp), code(sign)], why: '两处对上了' });
+  const route = add('补给车就走这条路', { based_on: [code(open)], reconsider_if: '看见风标再核对', cue: ['风标'] });
+  const me = add('我偏爱木制的风标', { read_with: [code(lamp)] });
+  const before = fs.readFileSync(paths.beliefs);
+  const current = () => readSection(home, 'beliefs').filter(r => r.status === 'active').map(r => r.id);
+  assert.deepEqual(current(), [lamp, sign, open, route, me]);
+  assert.equal(read(route).entry.question, true);
+  assert.ok(!before.includes('bm1.'));
+  const out = write('update', { id: lamp, text: '灯影来自附近的船', expected_version: 1 });
+  assert.ok(out.ok && !out.viewPending, out.error);
+  assert.deepEqual(current(), [lamp, sign, me]);
+  assert.deepEqual(read(open).entry.basis, { status: 'changed', recorded_status: 'active',
+    sources: [{ id: lamp, version: 1 }, { id: sign, version: 1 }] });
+  for (const id of [open, route]) {
+    const r = read(id);
+    assert.equal(r.entry.status, 'tentative');
+    assert.equal(r.entry.question, undefined);
+    assert.match(formatNoteReview(r.entry), /依据.*待核/);
+    assert.equal(write('add', { text: '盲从旧说', based_on: [code(id)] }).ok, false);
+  }
+  assert.doesNotMatch(beliefsPromptBlock(home), /气闸大概|西闸大概|补给车/);
+  assert.match(beliefsPromptBlock(home), /木制/);
+  assert.deepEqual(read(me).bookmarks.earlier.map(e => [e.id, e.version]), [[lamp, 1]]);
+  assert.equal(read(me).entry.basis, undefined);
+  assert.deepEqual(fs.readFileSync(paths.beliefs).subarray(0, before.length), before);
+  assert.equal(write('update', { id: open, status: 'active', expected_version: 1 }).ok, false);
+  assert.equal(write('close', { id: open, expected_version: 1, change_reason: '我暂时不去' }).entry.status, 'retired');
+  assert.equal(read(route).entry.status, 'tentative');
+  assert.equal(write('update', { id: lamp, text: '岛台西侧的指示灯亮了', expected_version: 2 }).ok, true);
+  assert.equal(read(route).entry.status, 'tentative');
+});
+
+test('明确依据 · 不认跨册、同刻、过期、旧稿、混组和错用动作，不留原行', t => {
+  const { paths, lamp, sign, code, put, at, write, add } = signalBook(t);
+  const wrong = args => {
+    const prev = [paths.beliefs, paths.beliefsView].map(f => fs.readFileSync(f));
+    const out = write('add', { text: '无效新增', ...args });
+    assert.equal(out.ok, false, JSON.stringify(args));
+    assert.deepEqual([paths.beliefs, paths.beliefsView].map(f => fs.readFileSync(f)), prev);
+  };
+  const old = code(lamp);
+  const refused = (a, args) => assert.equal(write(a, { ...args, based_on: [code(lamp)] }).ok, false);
+  assert.equal(put('add', { text: '同时', based_on: [old] }, at + 1).ok, false);
+  refused('review', { id: sign });
+  refused('list');
+  refused('close', { id: sign, expected_version: 1 });
+  refused('update', { id: lamp, expected_version: 1, text: '自己证自己' });
+  const other = privateBook(t);
+  fs.mkdirSync(other.paths.dir, { recursive: true });
+  fs.copyFileSync(paths.beliefs, other.paths.beliefs);
+  const foreign = other.put('review', { id: lamp, with_bookmarks: true }, at + 30).bookmarks.code;
+  const sleeping = add('还没有定的', { status: 'tentative' });
+  const extra = add('港口气压表读数未变');
+  const fourth = add('船旗仍是橙色');
+  const fifth = add('二楼拉上了帘子');
+  assert.ok(write('update', { id: sign, text: '只指上风口', expected_version: 1 }).ok);
+  const group = [lamp, sign, extra, fourth].map(id => code(id));
+  for (const based_on of [[], null, group[0], [old], [foreign], [group[0], group[0]], [code(sign, 1)],
+    [...group, code(fifth)], [group[0], code(sleeping)], ['bm1.' + '0'.repeat(64)], Array(2)]) wrong({ based_on });
+  wrong({ section: 'relationship', based_on: [group[0]] });
+  const joint = add('四方都要在场', { based_on: group });
+  assert.ok(write('update', { id: fourth, status: 'tentative', expected_version: 1 }).ok);
+  assert.equal(put('review', { id: joint }).entry.status, 'tentative');
+});
+
+test('明确依据 · 收起一处两层都不可见，独立同词不变，解开后重核各自条件', async t => {
+  const { appendSovereigntyEvent } = await import('../src/memory-sovereignty.js');
+  const { readBeliefSequences, matchBeliefs, archivedNoteView } = await import('../src/soul-notes.mjs');
+  const { lamp, sign, paths, add, read, code, home, write, view } = signalBook(t);
+  const first = add('藏线青', { based_on: [code(lamp), code(sign)], read_with: [code(sign)], why: '隧道口' });
+  const last = add('藏线红', { based_on: [code(first)], reconsider_if: '更换联络处', cue: ['风鼓'] });
+  const alone = add('联络处我要自己去', { read_with: [code(lamp)] });
+  const file = path.join(home, 'memory');
+  fs.mkdirSync(file, { recursive: true });
+  const toggle = value => appendSovereigntyEvent(path.join(file, 'sovereignty.jsonl'),
+    { target_id: lamp, origin: 'her', op: 'set_shield', value });
+  const prior = fs.readFileSync(paths.beliefsView, 'utf8');
+  const stale = code(last);
+  assert.match(prior, /藏线红/);
+  toggle(true);
+  const snapshot = [beliefsPromptBlock(home), readSection(home, 'beliefs'), readBeliefSequences(home),
+    read(sign), read(alone), archivedNoteView(home, 'beliefs', prior), matchBeliefs(home, '藏线'),
+    ...[first,last].flatMap(id => [read(id), view(id, 1), view(id)])];
+  assert.doesNotMatch(JSON.stringify(snapshot), new RegExp('藏线|隧道口|风鼓|更换联络处|' + first + '|' + last));
+  assert.equal(view(first).ok, false);
+  assert.equal(view(last, 1).ok, false);
+  assert.equal(view(alone).entry.status, 'active');
+  assert.equal(readBeliefSequences(home, stale), null);
+  assert.equal(write('update', { id: last, text: '覆盖掉', expected_version: 1 }).ok, false);
+  toggle(false);
+  assert.equal(view(last).entry.status, 'active');
+  assert.equal(read(alone).bookmarks.earlier[0].id, lamp);
+  assert.equal(write('update', { id: sign, expected_version: 1, status: 'tentative' }).ok, true);
+  toggle(true);
+  assert.equal(view(last).ok, false);
+  toggle(false);
+  assert.equal(view(last).entry.status, 'tentative');
+});
+
+test('明确依据 · 旧读者只接触到已放下的封面，丢失、错引或无声脱钩都不回退', async t => {
+  const { verifyNoteHistory } = await import('../src/soul-notes.mjs');
+  const { lamp, sign, add, write, code, home, paths, read } = signalBook(t);
+  const id = add('闸门朝北开启', { based_on: [code(lamp), code(sign)], why: '这是两行信号的解释' });
+  const tail = write('update', { id, text: '闸门朝东开启', expected_version: 1 });
+  assert.ok(tail.ok);
+  assert.equal(tail.entry.basis.sources.length, 2);
+  assert.equal(traceSoulNote(path.join(home, 'memory'), { section: 'beliefs', action: 'add',
+    entry: read(id, 1).entry }), null);
+  assert.equal(traceSoulNote(path.join(home, 'memory'), { section: 'beliefs', action: 'update',
+    entry: tail.entry }), null);
+  const raw = fs.readFileSync(paths.beliefs, 'utf8');
+  const rows = raw.trim().split('\n').map(v => JSON.parse(v));
+  const old = rows.slice(-2);
+  for (const { basis_v1, ...cover } of old) {
+    assert.equal(cover.status, 'retired');
+    assert.doesNotMatch(JSON.stringify(cover), /闸门|信号|重想|bm1\./);
+    assert.equal(basis_v1.sources.length, 2);
+    assert.equal(basis_v1.body.id, id);
+  }
+  const seal = ({ note_hash, ...other }) => ({ ...other, note_hash: 'sha256:' + hash('sha256', JSON.stringify(other)) });
+  for (const change of [
+    r => { r.basis_v1.sources = []; },
+    r => { r.basis_v1.sources = r.basis_v1.sources.slice(1); },
+    r => { r.basis_v1.sources[0].hash = rows[1].note_hash; },
+    r => { r.basis_v1.sources[0].version = 9; },
+    r => { r.basis_v1.sources[0] = r.basis_v1.sources[1]; },
+    r => { r.basis_v1.sources[0].id = id; },
+    r => { r.basis_v1.body.id = lamp; },
+    r => { r.text = r.basis_v1.body.text; },
+    r => { r.status = 'active'; },
+    r => { delete r.basis_v1; },
+    r => { const body = r.basis_v1.body; delete r.basis_v1; delete r.record_type; Object.assign(r, body); },
+  ]) {
+    const copy = structuredClone(rows);
+    change(copy.at(-1));
+    copy[copy.length - 1] = seal(copy.at(-1));
+    const bad = copy.map(r => JSON.stringify(r)).join('\n') + '\n';
+    assert.throws(() => verifyNoteHistory(bad, 'beliefs'));
+    fs.writeFileSync(paths.beliefs, bad);
+    assert.equal(read(id).ok, false);
+    assert.equal(write('add', { text: '不能继续' }).ok, false);
+    assert.equal(fs.readFileSync(paths.beliefs, 'utf8'), bad);
+  }
+  fs.writeFileSync(paths.beliefs, raw);
+  const unchanged = filterNoteVersions(raw, 'beliefs', () => false);
+  assert.equal(unchanged.text, raw);
+  assert.equal(read(id).entry.text, '闸门朝东开启');
+});
+
+test('明确依据 · 删除屏障逐版截断，祖先的无关新版、独立书签与同字保留', async t => {
+  const { verifyNoteHistory } = await import('../src/soul-notes.mjs');
+  const { lamp, sign, read, code, write, add, paths, view } = signalBook(t);
+  const one = add('海雾里有临时信号', { based_on: [code(lamp), code(sign)], why: '看见灯座' });
+  const two = add('青灯号轮渡暂停', { based_on: [code(one)], why: '错开临时摆渡' });
+  const alone = add('我画的临时信号', { read_with: [code(lamp)] });
+  assert.ok(write('update', { id: lamp, text: '新灯在维修', expected_version: 1 }).ok);
+  const newer = add('改到维修班', { based_on: [code(lamp)] });
+  assert.ok(write('close', { id: one, change_reason: '不再提摆渡班', expected_version: 1 }).ok);
+  const raw = fs.readFileSync(paths.beliefs, 'utf8');
+  for (const byId of [false, true]) {
+    const out = filterNoteVersions(raw, 'beliefs', r => byId ? r.id === lamp : r.text === '岛台西侧的指示灯亮了');
+    assert.doesNotMatch(out.text, /岛台西侧|海雾里|看见灯座|青灯号|摆渡/);
+    assert.match(out.text, /我画的临时信号/);
+    verifyNoteHistory(out.text, 'beliefs');
+    fs.writeFileSync(paths.beliefs, out.text);
+    for (const id of [one, two]) assert.equal(view(id).ok, false);
+    assert.equal(read(alone).entry.status, 'active');
+    assert.equal(view(newer).ok, !byId);
+    assert.equal(view(lamp).ok, !byId);
+    if (!byId) assert.equal(view(lamp).entry.text, '新灯在维修');
+    assert.equal(filterNoteVersions(out.text, 'beliefs', () => false).text, out.text);
+  }
+});
+
+test('明确依据 · 自身引文受限可凭全新正文续写，不能借它重认已变的原依据', async t => {
+  const { appendPurgeBarrier } = await import('../src/memory-sovereignty.js');
+  const { computeTextHash } = await import('../src/memory-trace.js');
+  for (const changed of [false, true]) {
+    const { lamp, code, home, paths, add, write, view } = signalBook(t);
+    const quote = '图册中的星星有四个角。';
+    const id = add('以后再看图册', { based_on: [code(lamp)], why: '我读到“' + quote + '”才想起' });
+    if (changed) assert.ok(write('update', { id: lamp, status: 'tentative', expected_version: 1 }).ok);
+    fs.mkdirSync(path.join(home, 'memory'), { recursive: true });
+    appendPurgeBarrier(path.join(home, 'memory', 'purge-barriers.jsonl'), {
+      origin: 'her', at: '2026-11-01T00:00:00Z', barrier_id: 'pb_basis_note', target_id: 'mem_held',
+      target_content_hash: computeTextHash(quote), continuity_checked: true, whole_note_text_v1: true,
+    });
+    const before = fs.readFileSync(paths.beliefs);
+    const check = view(id);
+    assert.ok(check.entry?.quote_held && check.quote_review);
+    assert.doesNotMatch(JSON.stringify(check), /图册|四个角/);
+    const clean = { id, expected_version: 1, text: '先把光源记下来', status: 'active' };
+    assert.equal(write('update', clean).ok, false);
+    clean.quote_review = check.quote_review;
+    if (changed) {
+      assert.equal(write('update', clean).ok, false);
+      assert.match(formatNoteReview(check.entry), /tentative/);
+      clean.status = 'tentative';
+    }
+    assert.deepEqual(fs.readFileSync(paths.beliefs), before);
+    const next = write('update', clean);
+    assert.ok(next.ok, next.error);
+    assert.equal(next.entry.basis.status, changed ? 'changed' : 'current');
+    assert.equal(next.entry.status, clean.status);
+    assert.equal(next.entry.why, '');
+    assert.doesNotMatch(JSON.stringify(next), /图册|四个角|qc1\./);
+    assert.equal(write('update', clean).ok, false);
+  }
 });

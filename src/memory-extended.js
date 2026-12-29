@@ -20,7 +20,14 @@ export const EXTENDED_FILE = 'extended-refs.jsonl';
 export const EXTENDED_KINDS = Object.freeze(['note', 'list', 'artifact', 'link', 'other']);
 export const EXTENDED_PRIVACY = Object.freeze(['shared_with_owner', 'private_self']);
 const SAFE_ID_RE = /^[A-Za-z0-9_:.\-]{1,120}$/;
-const DIARY_RE = /[\\/]life[\\/]日记\.md$/u;
+// 旧登记也在读取时复核，不回写它当初的标签。包括迁移包中的对应路径。
+const PRIVATE_LIFE = /(?:^|\/)(?:life\/(?:日记(?:-\d{4}-\d{2}-\d{2})?\.md|在做的事\.md|diary\.md|doing\.md|state\.json|days\/[^/]+\.md)|memory\/autobiographical\/[^/]+\.md)$/iu;
+function privateLife(locator) {
+  if (locator?.type !== 'file' || typeof locator.value !== 'string') return false;
+  const matches = name => PRIVATE_LIFE.test(path.posix.normalize(name.replaceAll('\\', '/')));
+  // 查目录记录时不打开外部文件，也不解析可能指向网络位置的旧链接。
+  return matches(locator.value);
+}
 
 function nonEmpty(v) {
   return typeof v === 'string' && v.trim().length > 0;
@@ -89,7 +96,7 @@ export function registerExtendedRef(file, { origin, title = '', path: target = '
   } else {
     throw new Error('registerExtendedRef：要给 path（本机文件）或 url（链接）');
   }
-  const diary = locator.type === 'file' && DIARY_RE.test(locator.value);
+  const diary = privateLife(locator);
   const privacy = diary ? 'private_self' : (EXTENDED_PRIVACY.includes(privacy_domain) ? privacy_domain : 'shared_with_owner');
   const ref = {
     schema_version: '2.1',
@@ -160,12 +167,13 @@ export function visibleExtendedRefs(file, { sovereigntyState = null, context = D
   const out = [];
   for (const ref of readExtendedRefs(file).latest.values()) {
     if (ref.status !== 'active') continue;
-    const asRecord = { id: ref.ref_id, text: `${ref.title} ${ref.note ?? ''}`, privacy_domain: ref.privacy_domain };
+    const privacy_domain = privateLife(ref.locator) ? 'private_self' : ref.privacy_domain;
+    const asRecord = { id: ref.ref_id, text: `${ref.title} ${ref.note ?? ''}`, privacy_domain };
     if (!gate.isVisible(asRecord, ctx)) continue;
     const links = Array.isArray(ref.linked_trace_ids) ? ref.linked_trace_ids : [];
     const visibleLinks = links.filter((id) => gate.isVisible({ id }, ctx));
     if (links.length && !visibleLinks.length) continue;
-    out.push({ ...ref, linked_trace_ids: visibleLinks });
+    out.push({ ...ref, privacy_domain, linked_trace_ids: visibleLinks });
   }
   return out;
 }

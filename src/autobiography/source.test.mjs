@@ -80,3 +80,21 @@ test('Use plain data only. No execution of input accessors, hooks or custom prot
   assert.equal(compareCardSource(Object.defineProperty({}, 'recorded_source',{ get: act }), cardSourceKey(ticket)), 'invalid');
   assert.equal(calls, 0);
 });
+
+test('Only the same pre-close card can retain a judgment when its reply window closes', () => {
+  const row = { ...ticket, source: 'qq-owner', platform: 'qq', conversationKey: 'private:712',
+    messageRefs: [{ message_id: '412', text_hash: hash('one') }] };
+  const key = cardSourceKey(row);
+  const closed = { ...row, replyInterrupted: true, replyClosedOn: key };
+  assert.ok(key);
+  assert.equal(cardSourceKey(closed), key);
+  assert.equal(cardSourceKey(JSON.parse(JSON.stringify(closed))), key);
+  for (const edit of [
+    { replyClosedOn: undefined }, { replyClosedOn: hash('another') }, { speaker: 'B' },
+    { text: row.text + '改过' }, { botReply: '新答复' }, { mergedFrom: ['prior'] },
+    { source: 'qq-self' }, { messageRefs: [] }, { messageRefs: [{ ...row.messageRefs[0], message_id: '413' }] },
+  ]) assert.notEqual(cardSourceKey({ ...closed, ...edit }), key);
+  assert.notEqual(cardSourceKey({ ...ticket, replyInterrupted: true, replyClosedOn: cardSourceKey(ticket) }), cardSourceKey(ticket));
+  const mixed = { ...row, mergedFrom: ['prior'] };
+  assert.notEqual(cardSourceKey({ ...mixed, replyInterrupted: true, replyClosedOn: cardSourceKey(mixed) }), cardSourceKey(mixed));
+});

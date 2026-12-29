@@ -6,7 +6,7 @@
  *   1. L1 原迹 / L2 梗概穿透到的细节（两段式钻取）——最多 2 条；
  *   2. 热卡注入块里没有、但词面对上的长尾旧事——最多 1 条；
  *   3. 她对其中某件事的看法变过（L3 年轮折叠）——最多 1 条；
- *   4. 隐约联想到（单跳漂移）——最多 1 条。
+ *   4. 间接的线索（单跳漂移）——最多 1 条。
  * 按这个优先级装，装满 maxChars 就停；什么都没有就是空串（安静是合法输出）。
  * 2026-12-06 收紧：默认 0 条、过相关性门槛才给；日常态 ≤2 条 / ≈200 字，独处态才给完整配额与年轮；
  *   在问问题时不漂移；同一条在同一会话 45 分钟内不重复（见 RECALL_MODE_BUDGET）。
@@ -17,19 +17,20 @@
  *   · 0 次模型调用，只读不写（检索本身是只读的；会话启动效应在调用方的内存缓存里）；
  *   · 热卡 JSON 按 mtime+size 缓存，平时每轮只是一次检索。
  */
-import fs from 'node:fs';
+import { hotOwnerTurns } from './memory-card.js';
+import { openPromptView } from './memory-prompt-view.js';
 import path from 'node:path';
 
 import { hearsayPrefix } from './memory-conflict-buffer.js';
-import { quotedEvidence, receiptLabel } from './memory-gist.js';
+import { memoryDay, quotedEvidence, receiptLabel } from './memory-gist.js';
 import { foldQuery } from './memory-query-index.js';
 import { cardSourceKey } from './autobiography/source.mjs';
-import { recallTextKey } from './wake-cue-receipts.js';
-import { alreadyShown, cardExcerpt, cardVersion, excerptLabel, hitSourceKey, originalPart, searchMemories, traceWindow } from './memory-search.js';
+import { RECALL_SECTION_TITLE, recallTextKey } from './wake-cue-receipts.js';
+import { alreadyShown, cardExcerpt, cardVersion, excerptLabel, hitOwnerTurn, hitSourceKey, originalPart, searchMemories, traceWindow } from './memory-search.js';
 import { sendLabel, QQ_SIDE } from './memory-tape-fields.js';
-import { displayAttributionName as attributionName, computeTextHash, sourceVersion, uncertainSpeaker } from './memory-trace.js';
-import { archiveSource, memoryReferenceKey, promptArchiveBatches, traceIndex, traceSource } from './memory-source-cache.js';
-import { createVisibilityGate, loadSovereigntyForMemoryDir, promptVisibilityContext, visibilityStateCurrent } from './memory-sovereignty.js';
+import { displayAttributionName as attributionName, computeTextHash, uncertainSpeaker } from './memory-trace.js';
+import { memoryReferenceKey, traceIndex, traceOwnerTurns } from './memory-source-cache.js';
+import { createVisibilityGate, loadSovereigntyForMemoryDir, visibilityStateCurrent } from './memory-sovereignty.js';
 import { classifyWorkingSelfMode } from './memory-working-self.js';
 
 export const RECALL_INJECT_DEFAULTS = Object.freeze({ maxChars: 420, maxRecall: 2, maxLongTail: 1, maxEvolution: 1, maxDrift: 1 });
@@ -47,10 +48,10 @@ export const RECALL_MODE_BUDGET = Object.freeze({
 export const RECALL_REFRACTORY_MS = 45 * 60 * 1000;
 /** 隐约联想（drift）的跨唤醒不应期：8 小时，避免独处 / 潜水按小时唤醒时同一条旧话反复复读。 */
 export const RECALL_DRIFT_REFRACTORY_MS = 8 * 3_600_000;
-const HEADER = '【脑海里闪过的】（只是一闪而过的零碎，不自然就别提；记不清就别编）';
+const HEADER = RECALL_SECTION_TITLE + '（由栖选取，未必相关。不自然就别提，记不清就别编）';
 
 const SELF_LABEL = '自己当时说';
-const DIRECTION_HEADER = '【脑海里闪过的】（本方指你这边，未必亲笔。不自然别提，不清楚别编）';
+const DIRECTION_HEADER = RECALL_SECTION_TITLE + '（本方指你这边，未必亲笔。不自然别提，不清楚别编）';
 const bodySide = hit => hit.qqBody ? QQ_SIDE : SELF_LABEL;
 const attachedSide = hit => hit.replySendLabel || (hit.qqAttachment ? QQ_SIDE : SELF_LABEL);
 const refractory = new Map(); // 记忆目录、读者和会话 -> Map(itemKey -> { at, ms })
@@ -84,8 +85,6 @@ export const PAST_CUE_RE = /(还记得|记不记得|记得吗|想起|那次|上�
 // 不保存原文前缀。不可变原迹按编号冷却，卡片连本轮可见的说话人、正文和答复一起核。
 const itemKey = (...parts) => computeTextHash(JSON.stringify(parts));
 const traceKey = t => itemKey('trace', t.trace_id || t.text);
-
-const cardCache = new Map(); // file -> { key, card }
 
 // 自动闪回不是主动检索。只有排进短提示的卡才参与下一次排序。
 // 读分时只给内存缓冲区交读者和原件共同决定的键。没把握核回时不记。
@@ -138,34 +137,12 @@ export function noteRecallDelivery(receipt, primingCache, now = Date.now(), pin)
   return true;
 }
 
-function loadCard(memoryDir) {
-  const file = path.join(String(memoryDir), 'memory-card.json');
-  try {
-    const key = sourceVersion(file);
-    // 新角色可能只有原迹，尚无热卡。读坏的热卡仍返回 null，不能视作空白。
-    if (!key) { cardCache.delete(file); return { records: [] }; }
-    const hit = cardCache.get(file);
-    if (hit && hit.key === key) return hit.card;
-    const card = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file)));
-    if (sourceVersion(file) !== key) return null;
-    cardCache.set(file, { key, card });
-    if (cardCache.size > 4) cardCache.delete(cardCache.keys().next().value);
-    return card;
-  } catch {
-    return null;
-  }
-}
-
-// 固定本次提示可用的三种来源。只有本模块自己读的热卡，以及
-// 完全相同的只读档案和读者能复用。外部传入的可变对象每次重新核对。
-const promptViews = new WeakMap();
-const traceSets = new WeakMap();
 // Reuse only the rows of this prompt's immutable snapshot. A duplicate id
 // resolves to null. The later read must rebuild both scope and visibility.
-function dialogueRow(dir, context, key, account, id) {
+function dialogueRow(dir, view, key, account, id) {
   const file = path.join(dir, 'traces.jsonl');
   if (!/^tr_ev_[a-f0-9]{16}$/.test(id)) return;
-  const row = traceSets.get(context)?.get(id);
+  const row = view.byId?.get(id);
   if (!row || row.epistemic_degraded || row.provenance?.source_type !== 'first_hand_dialogue' ||
       row.provenance.channel !== key || row.payload?.conversation_key !== key ||
       (row.payload.qq_scope !== undefined && row.payload.qq_scope !== account) ||
@@ -177,25 +154,12 @@ function dialogueRow(dir, context, key, account, id) {
 
 export function flashedDialogue({ memoryDir: dir, key, account, originalAccount, sovereigntyState }, id, expected) {
   if (!account || account !== originalAccount || !key || !expected) return;
-  const card = loadCard(dir);
-  if (!card) return;
-  const context = promptView(dir, card, key, account, originalAccount, true);
-  const row = context && dialogueRow(dir, context, key, account, id);
+  const view = openPromptView(dir, { ownerPrivateKey: key, account, originalAccount });
+  if (!view) return;
+  const { context } = view;
+  const row = dialogueRow(dir, view, key, account, id);
   if (row && memoryReferenceKey(row) === expected && createVisibilityGate(sovereigntyState).isVisible(row, context) &&
       visibilityStateCurrent(sovereigntyState, dir)) return row;
-}
-function promptView(dir, card, ownerPrivateKey, account, originalAccount, reusable) {
-  const archive = archiveSource(path.join(dir, 'memory-card-full.jsonl'));
-  const traces = traceSource(path.join(dir, 'traces.jsonl'));
-  if (archive?.incomplete || traces?.incomplete || !Array.isArray(card?.records)) return null;
-  const prior = reusable && promptViews.get(card);
-  if (prior && prior.archive === archive && prior.traces === traces && prior.ownerPrivateKey === ownerPrivateKey &&
-      prior.account === account && prior.originalAccount === originalAccount) return prior.context;
-  const context = promptVisibilityContext([card.records, ...promptArchiveBatches(archive), traces?.rows ?? []],
-    { ownerPrivateKey, account, originalAccount });
-  if (traces) traceSets.set(context, traceIndex(path.join(dir, 'traces.jsonl')));
-  if (reusable) promptViews.set(card, { archive, traces, ownerPrivateKey, account, originalAccount, context });
-  return context;
 }
 
 const MEDIA_PLACEHOLDER_RE = /\[(?:表情|图片|动画表情|商城表情|转发消息|拍一拍|语音|视频|文件)(?:[^\]\n]{0,30})?\]/gu;
@@ -373,8 +337,29 @@ function shownTurns(t) {
   }).filter(Boolean);
 }
 
+// 一段全是他的来信时，可只展示还没有递过的连续整句。不能把隔开
+// 的两句接成一句，或从有问有答的一段里单拎出一侧。截取后保留节选标记。
+function unseenSpan(trace, turns, hot, row) {
+  if (!hot?.size || !turns || turns.some(k => !k)) return { trace, turns };
+  const first = turns.findIndex(k => !hot.has(k));
+  if (first < 0) return null;
+  if (trace.turnLayout.some(t => t.self)) return { trace, turns };
+  const last = turns.findLastIndex(k => !hot.has(k));
+  if ((first === 0 && last === turns.length - 1) || turns.slice(first, last + 1).some(k => hot.has(k))) {
+    return { trace, turns };
+  }
+  const turnLayout = trace.turnLayout.slice(first, last + 1);
+  const offset = trace.turnLayout.slice(0, first).reduce((n, t) => n + t.length + 1, 0);
+  const length = turnLayout.reduce((n, t) => n + t.length + 1, 0) - 1;
+  return {
+    trace: { ...trace, text: trace.text.slice(offset, offset + length), turnLayout, excerpt: true,
+      date: memoryDay(row.payload.turns[first].at) },
+    turns: turns.slice(first, last + 1),
+  };
+}
+
 /**
- * @param {{memoryDir:string, query:string, hotText?:string, now?:number, primingCache?:object, card?:object,
+ * @param {{memoryDir:string, query:string, hotText?:string, hotView?:object, now?:number, primingCache?:object, card?:object,
  *          hasToolCall?:boolean, options?:object, delivery?:{key:string, pending:Function}}} input
  * @returns {{text:string, items:number, mode:string, parts:Record<string,number>, receipt?:object}}
  */
@@ -410,7 +395,7 @@ export function buildRecallInjection(input = {}) {
   return second.text ? second : out;
 }
 
-function collectPrompt({ memoryDir, query = '', hotText = '', now = Date.now(), primingCache = null, card = null, hasToolCall = false, sessionKey = '', ownerPrivateKey = '', account, originalAccount, mode: modeHint = 'auto', allowDrift = true, options = {}, delivery = null }, detail = '') {
+function collectPrompt({ memoryDir, query = '', hotText = '', hotView, now = Date.now(), primingCache = null, card = null, hasToolCall = false, sessionKey = '', ownerPrivateKey = '', account, originalAccount, mode: modeHint = 'auto', allowDrift = true, options = {}, delivery = null }, detail = '') {
   const cfg = { ...RECALL_INJECT_DEFAULTS, ...(options ?? {}) };
   const empty = (mode = '', reason = '') => ({ text: '', items: 0, mode, parts: {}, ...(reason ? { reason } : {}) });
   const full = String(query ?? '').trim();
@@ -430,11 +415,11 @@ function collectPrompt({ memoryDir, query = '', hotText = '', now = Date.now(), 
   // 在读热卡之前就固定本轮的权限，交付前再验。无效结果不应占用下一次回忆的冷却期。
   const sovereigntyState = loadSovereigntyForMemoryDir(memoryDir);
   if (sovereigntyState.warnings.length) return empty('', 'visibility_unverified');
-  const activeCard = card ?? loadCard(memoryDir);
-  let context;
-  try { context = promptView(memoryDir, activeCard, ownerPrivateKey, account, originalAccount, card == null); }
+  let view;
+  try { view = openPromptView(memoryDir, { ownerPrivateKey, account, originalAccount, card }); }
   catch { return empty('', 'source_unverified'); }
-  if (!context) return empty('', 'source_unverified');
+  if (!view) return empty('', 'source_unverified');
+  const { context, card: activeCard } = view;
   const seat = sessionKey && itemKey(path.resolve(String(memoryDir)), account, originalAccount, ownerPrivateKey, sessionKey);
   // 这次补查不使用先前展示带来的加权，也不因选中自己而加分。
   const priming = !phrase && ownerPrivateKey ? promptPriming(primingCache, seat, now) : null;
@@ -578,22 +563,35 @@ function collectPrompt({ memoryDir, query = '', hotText = '', now = Date.now(), 
   };
 
   const candidates = [];
+  // 读权已核过。只在同一主人私聊内按正式收件区分同文不同件。
+  const aligned = account && sessionKey === ownerPrivateKey && ownerPrivateKey;
+  const hotTurns = aligned && card == null && hotOwnerTurns(hotView, memoryDir, ownerPrivateKey, hotText);
+  const remaining = t => {
+    const row = aligned && view.byId?.get(t.trace_id);
+    const ids = row && traceOwnerTurns(row, t);
+    if (!(hotTurns && ids) && alreadyShown(hotText, t.text)) return null;
+    return unseenSpan(t, ids, hotTurns, row);
+  };
   // 1. L1 / L2 穿透到的细节
   const recallTraces = [
     ...(result.recall?.gists ?? []).flatMap((g) => g.traces.map((t) => ({ ...t, gist: g.summary }))),
     ...(result.recall?.traces ?? []),
   ];
   const seen = new Set();
-  for (const t of recallTraces) {
+  for (const incoming of recallTraces) {
     if (detail || cfg.maxRecall <= 0) break;
-    if (phrase && !t?.turnLayout?.length) continue;
-    if (!t?.text || seen.has(t.trace_id) || meaningfulLength(t.text) < 4 || alreadyShown(hotText, t.text) || !relevant(traceContent(t).join('\n')) || cooling(traceKey(t))) continue;
+    if (phrase && !incoming?.turnLayout?.length) continue;
+    if (!incoming?.text || seen.has(incoming.trace_id) || meaningfulLength(incoming.text) < 4) continue;
+    const span = remaining(incoming);
+    if (!span) continue;
+    const { trace: t, turns } = span;
+    if (!relevant(traceContent(t).join('\n')) || cooling(traceKey(t))) continue;
     seen.add(t.trace_id);
     const label = hearsayPrefix(t);
     const prefix = `- ${t.date ? `${t.date} ` : ''}${label}${t.excerpt ? '【节选】' : ''}`;
     const body = formatRecallBody(t.text, { ...t, selfLabel: SELF_LABEL });
     if (!body) continue;
-    candidates.push({ part: 'recall', trace: t, key: traceKey(t), ms: RECALL_REFRACTORY_MS, prefix, body, suffix: '', preferred: clipN(120) });
+    candidates.push({ part: 'recall', trace: t, turns, key: traceKey(t), ms: RECALL_REFRACTORY_MS, prefix, body, suffix: '', preferred: clipN(120) });
   }
   // 2. 热卡注入块里没有的长尾旧事
   for (const hit of result.hits ?? []) {
@@ -613,16 +611,19 @@ function collectPrompt({ memoryDir, query = '', hotText = '', now = Date.now(), 
       if (words.length) peers.push({ hit, words });
     }
     if (blocked) continue;
-    const replyShown = hit.replyExcerpt ? hit.replyAlreadyShown : alreadyShown(hotText, answer, hit.replySendLabel);
+    const ownerTurn = aligned && hitOwnerTurn(hit);
+    const replyShown = hotTurns && ownerTurn && hit.reply ? hotTurns.has(ownerTurn)
+      : hit.replyExcerpt ? hit.replyAlreadyShown : alreadyShown(hotText, answer, hit.replySendLabel);
     const replyMatch = replyFits && !replyShown;
-    const questionShown = hit.textExcerpt ? hit.textAlreadyShown : alreadyShown(hotText, hit.text, hit.selfSendLabel);
+    const questionShown = hotTurns && ownerTurn ? hotTurns.has(ownerTurn)
+      : hit.textExcerpt ? hit.textAlreadyShown : alreadyShown(hotText, hit.text, hit.selfSendLabel);
     const questionMatch = questionFits && !questionShown;
     if (!questionMatch && !replyMatch) continue;
     const reply = mode === 'solitary' || replyMatch || (privateReply && !replyShown) ? answer : '';
     const prefix = `- ${hit.date ? `${hit.date} ` : ''}`;
     const body = formatRecallBody(hit.text, { who: hit.who, selfLabel: bodySide(hit) });
     if (!body) continue;
-    candidates.push({ part: 'longTail', hit, key: hitKey(hit), ms: RECALL_REFRACTORY_MS, prefix, body,
+    candidates.push({ part: 'longTail', hit, ownerTurn, key: hitKey(hit), ms: RECALL_REFRACTORY_MS, prefix, body,
       answer: reply, replyMatch, questionMatch, suffix: '', preferred: clipN(120) });
   }
   // 3. 看法变过（L3 年轮）——只在独处态给：日常对话里突然提「我对这件事的看法变过」最像背资料
@@ -635,14 +636,16 @@ function collectPrompt({ memoryDir, query = '', hotText = '', now = Date.now(), 
       candidates.push({ part: 'evolution', key: hitKey(evolved), ms: RECALL_REFRACTORY_MS, prefix, body: evolved.evolution, suffix: '', preferred: 80 });
     }
   }
-  // 4. 隐约联想到——只在开放闲聊（不是在问问题）且允许漂移时；跨唤醒冷却拉长至 8 小时
+  // 4. 间接的线索——只在开放闲聊（不是在问问题）且允许漂移时；跨唤醒冷却拉长至 8 小时
   if (!phrase && !named && allowDrift !== false && !isQuestion(full) && !(full.length > 200 && /[?？]/u.test(full))) {
-    for (const d of (result.drift ?? []).slice(0, cfg.maxDrift)) {
-      if (!d?.text || meaningfulLength(d.text) < 4 || alreadyShown(hotText, d.text) || cooling(traceKey(d))) continue;
+    for (const raw of (result.drift ?? []).slice(0, cfg.maxDrift)) {
+      if (!raw?.text || meaningfulLength(raw.text) < 4 || cooling(traceKey(raw))) continue;
+      const d = remaining(raw)?.trace;
+      if (!d) continue;
       const body = formatRecallBody(d.text, { ...d, selfLabel: SELF_LABEL });
       if (!body) continue;
       candidates.push({ part: 'drift', trace: d, key: traceKey(d), ms: RECALL_DRIFT_REFRACTORY_MS,
-        prefix: '- （隐约联想到）' + hearsayPrefix(d) + (d.excerpt ? '【节选】' : ''), body, suffix: '', preferred: clipN(120) });
+        prefix: '- （间接的线索）' + hearsayPrefix(d) + (d.excerpt ? '【节选】' : ''), body, suffix: '', preferred: clipN(120) });
     }
   }
   if (!candidates.length) return empty(mode, 'below_threshold');
@@ -666,7 +669,7 @@ function collectPrompt({ memoryDir, query = '', hotText = '', now = Date.now(), 
     candidates.sort((a, b) => Number(!!b.words.length) - Number(!!a.words.length));
   }
 
-  const lines = [detail ? '【脑海里闪过的】（只对上了一处字眼，可能是另一件事，别据此猜答案）' : phrase ? '【脑海里闪过的】（只对上引号里的字，谁说的、是否认同、后来有没有改口还要核对）' : HEADER];
+  const lines = [detail ? RECALL_SECTION_TITLE + '（只对上了一处字眼，可能是另一件事，别据此猜答案）' : phrase ? RECALL_SECTION_TITLE + '（只对上引号里的字，谁说的、是否认同、后来有没有改口还要核对）' : HEADER];
   const endings = [];
   const shownCards = [];
   const choices = [];
@@ -675,10 +678,12 @@ function collectPrompt({ memoryDir, query = '', hotText = '', now = Date.now(), 
   const parts = {};
   const used = [];
   const displayed = new Set();
+  const displayedTurns = new Set();
   for (const c of candidates) {
     if (c.part === 'recall' && (parts.recall ?? 0) >= cfg.maxRecall) continue;
     if (c.hit && (parts.longTail ?? 0) >= cfg.maxLongTail) continue;
-    if (c.hit && !c.answer && !c.hit.textExcerpt && displayed.has(c.body)) {
+    if (c.hit && !c.hit.textExcerpt &&
+        (c.ownerTurn ? displayedTurns.has(c.ownerTurn) : !c.answer && displayed.has(c.body))) {
       used.push({ key: c.key, ms: c.ms });
       continue;
     }
@@ -708,10 +713,13 @@ function collectPrompt({ memoryDir, query = '', hotText = '', now = Date.now(), 
         if (version) choices.push({ line: lines.length - 1, id: c.hit.id, version });
       }
     } else if (canPin && c.trace) {
-      const row = dialogueRow(memoryDir, context, ownerPrivateKey, account, c.trace.trace_id);
+      const row = dialogueRow(memoryDir, view, ownerPrivateKey, account, c.trace.trace_id);
       if (row) choices.push({ line: lines.length - 1, id: row.trace_id, version: memoryReferenceKey(row) });
     }
-    if (complete && c.trace) for (const body of shownTurns(c.trace)) displayed.add(body);
+    if (complete && c.trace) {
+      for (const k of c.turns || []) if (k) displayedTurns.add(k);
+      if (!c.turns) for (const body of shownTurns(c.trace)) displayed.add(body);
+    }
     used.push({ key: c.key, ms: c.ms });
     parts[c.part] = (parts[c.part] ?? 0) + 1;
   }
@@ -732,9 +740,9 @@ function collectPrompt({ memoryDir, query = '', hotText = '', now = Date.now(), 
     if (label === reserved) continue;
     const cost = label.length - reserved.length;
     if (cost > spare) {
-      const short = phrase ? '【脑海里闪过的】（只核字，话主和改口待查）'
-        : lines[0] === DIRECTION_HEADER ? '【脑海里闪过的】（本方未必亲笔。存疑别编）'
-        : '【脑海里闪过的】（零碎。不自然别提，存疑别编）';
+      const short = phrase ? RECALL_SECTION_TITLE + '（只核字，话主和改口待查）'
+        : lines[0] === DIRECTION_HEADER ? RECALL_SECTION_TITLE + '（本方未必亲笔。存疑别编）'
+        : RECALL_SECTION_TITLE + '（零碎。不自然别提，存疑别编）';
       if (lines[0].length - short.length + spare < cost) continue;
       spare += lines[0].length - short.length;
       lines[0] = short;

@@ -5,9 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { crc32 } from 'node:zlib';
 import { sliceHead } from './safe-text.js';
-import { attributionName, contentVersion, computeTextHash, computeTraceHash, dialogueRef, readMemoryLines, sourceVersion } from './memory-trace.js';
+import { attributionName, contentVersion, computeTextHash, computeTraceHash, dialogueRef, readMemoryLines, sourceReadBinding, sourceVersion } from './memory-trace.js';
 import { accountKey, accountScopeOf } from './qq-account-scope.js';
-import { assertNoCoTKeys, inboxAuthor, inboxPrivate, inboxSendFields, INBOX_ARCHIVE_DIR, rawOnlyMessage } from './memory-tape-fields.js';
+import { assertNoCoTKeys, receivedAuthor, inboxPrivate, inboxSendFields, INBOX_ARCHIVE_DIR, rawOnlyMessage } from './memory-tape-fields.js';
 
 const issue = code => Object.assign(new Error('收件箱校验失败，保留现有文件。'), { code });
 const requireFile = file => {
@@ -16,10 +16,44 @@ const requireFile = file => {
   return stat;
 };
 
-function locked(dir, action) {
-  fs.mkdirSync(dir, { recursive: true });
+// 恢复会移动整棵目录。旧目标暂时缺席时不能把新建的同名目录当作原角色。
+// 只在标准角色布局检查已有的两种事务标记；不删锁，不猜旧事务是否完成。
+function requireWritableInbox(dir) {
+  const memory = path.resolve(dir);
+  const characters = path.dirname(path.dirname(memory));
+  if (path.basename(memory).toLowerCase() !== 'memory' || path.basename(characters).toLowerCase() !== 'characters') return;
+  for (const base of [path.join(path.dirname(characters), '.vessel-restore'), path.join(characters, '.vessel-soul-import')]) {
+    for (const ext of ['.lock', '.json']) if (fs.lstatSync(base + ext, { throwIfNoEntry: false })) throw issue('INBOX_RESTORE');
+  }
+}
+
+// 只在同步回调内持锁。真删的读取、筛选和替换必须属于同一临界区。
+export function withInboxWriteLock(dir, action) {
+  const parent = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (parent && !parent.isDirectory()) throw issue('INBOX_INVALID');
+  requireWritableInbox(dir);
+  if (!parent) fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, '.inbox-writer.sqlite');
-  requireFile(file);
+  const before = requireFile(file);
+  if (before && before.nlink !== 1) throw issue('INBOX_INVALID');
+  return locked(file, () => {
+    requireWritableInbox(dir);
+    const now = requireFile(file);
+    if (now?.nlink !== 1 || (before && (before.dev !== now.dev || before.ino !== now.ino))) throw issue('INBOX_CHANGED');
+    return action();
+  });
+}
+
+// 恢复端已持有发布锁，等先入场的写者离开，再核对目标清单。不为旧角色创建锁文件。
+export function waitForInboxWriter(dir) {
+  const file = path.join(dir, '.inbox-writer.sqlite');
+  const before = requireFile(file);
+  if (!before) return;
+  if (before.nlink !== 1) throw issue('INBOX_INVALID');
+  locked(file, () => {});
+}
+
+function locked(file, action) {
   const DatabaseSync = process.getBuiltinModule?.('node:sqlite')?.DatabaseSync;
   if (!DatabaseSync) throw issue('INBOX_LOCK');
   const db = new DatabaseSync(file);
@@ -54,17 +88,92 @@ function readAt(file, start, bytes) {
   } finally { if (owns) fs.closeSync(fd); }
 }
 
-// 文件只有最后一个 \n 丢了，或留着半行，都先补一个分隔符。坏行保留原字节供后续核对。
-function appendChecked(file, body) {
+// 旧末行不完整时只补分隔符。未决标记沿用真删和恢复已经识别、日备不携带的临时件名。
+// 只保留本次操作的文件身份、边界和摘要。进程中断后不能仅凭一段相同前缀截掉旧字节。
+const pendingAppend = file => file + '.0.0.tmp';
+const endOfPrefix = (fd, size) => readAt(fd, Math.max(0, size - 4096), Math.min(size, 4096));
+
+function appendChecked(file, body, current) {
   const open = typeof file === 'number';
   const start = open ? fs.fstatSync(file).size : requireFile(file)?.size ?? 0;
-  const separate = start > 0 && readAt(file, start - 1, 1)[0] !== 10;
-  const bytes = Buffer.from((separate ? '\n' : '') + body + '\n');
-  fs.appendFileSync(file, bytes, { mode: 0o600, flush: !open });
-  if (!readAt(file, start, bytes.length).equals(bytes)) throw issue('INBOX_CHANGED');
+  const tail = open ? endOfPrefix(file, start) : start && readAt(file, start - 1, 1);
+  const bytes = Buffer.from((start && tail.at(-1) !== 10 ? '\n' : '') + body + '\n');
+  const append = () => {
+    fs.appendFileSync(file, bytes, { mode: 0o600, flush: !open });
+    if (!readAt(file, start, bytes.length).equals(bytes)) throw issue('INBOX_CHANGED');
+  };
+  // 月档写的是独占副本，发布前已有整卷校验。只有正式活动件是原位追加。
+  if (!open) return append();
+  const fd = file, mark = pendingAppend(current);
+  const info = fs.fstatSync(fd, { bigint: true });
+  if (info.nlink !== 1n || !sameFile(fd, current)) throw issue('INBOX_CHANGED');
+  const plan = { v: 1, dev: String(info.dev), ino: String(info.ino), start,
+    prior: crypto.hash('sha256', tail), length: bytes.length, digest: crypto.hash('sha256', bytes) };
+  const stamp = Buffer.from(JSON.stringify({ ...plan, seal: crypto.hash('sha256', JSON.stringify(plan)) }));
+  const owner = fs.openSync(mark, 'wx+', 0o600);
+  const owned = () => sameFile(owner, mark) && fs.fstatSync(owner).nlink === 1;
+  const unchanged = (ref, n) => {
+    const now = fs.fstatSync(ref, { bigint: true });
+    return now.dev === info.dev && now.ino === info.ino && now.nlink === 1n && now.size === BigInt(start + n)
+      && endOfPrefix(ref, start).equals(tail) && sameFile(ref, current);
+  };
+  // 上面的按位置读取不推进文件游标。仅靠相同前缀无法排除另一只句柄追加了同样的字节。
+  const atEnd = () => fs.readSync(fd, Buffer.allocUnsafe(1), 0, 1, null) === 0;
+  const verified = () => owned() && fs.fstatSync(owner).size === stamp.length &&
+    readAt(owner, 0, stamp.length).equals(stamp);
+  let clear = false, writing = false, completeBytes = 0;
+  try {
+    fs.writeFileSync(owner, stamp);
+    fs.fdatasyncSync(owner);
+    if (!verified() || !unchanged(fd, 0)) throw issue('INBOX_CHANGED');
+    writing = true;
+    try {
+      append();
+      if (!unchanged(fd, bytes.length) || !atEnd()) throw issue('INBOX_CHANGED');
+      completeBytes = bytes.length;
+      clear = true;
+    } catch (error) {
+      // 只处理仍持同一把锁、同一次调用中实际看到的短写。完整行即使报错也不撤回。
+      // Windows 的 O_APPEND 句柄不允许截短，另开 r+ 后同时核对两只句柄和原路径。
+      const n = fs.fstatSync(fd).size - start;
+      const matches = ref => unchanged(ref, n) && readAt(ref, start, n).equals(bytes.subarray(0, n));
+      if (n >= 0 && n <= bytes.length && verified() && matches(fd) && (!n || atEnd())) {
+        // 仅缺末尾 LF 时，原句已能被读者和日备完整读出，留给下一条补分隔符。
+        const complete = n >= bytes.length - 1;
+        if (n > 0 && !complete) {
+          const repair = fs.openSync(current, 'r+');
+          try {
+            if (!matches(repair) || !verified() || !matches(fd) || !atEnd()) throw issue('INBOX_CHANGED');
+            fs.ftruncateSync(repair, start);
+            fs.fsyncSync(repair);
+          } finally { fs.closeSync(repair); }
+        }
+        clear = unchanged(fd, complete ? n : 0);
+        if (clear && complete) completeBytes = n;
+      }
+      throw error;
+    }
+  } finally {
+    try {
+      if (completeBytes) {
+        // 先刷新已成句的字节，再撤下未决标记。失败时保留原件和标记，不重试截短。
+        // 锁外仍要刷新同一句柄，成功回执的原有约定不变。
+        fs.fdatasyncSync(fd);
+        if (!unchanged(fd, completeBytes) || !atEnd() ||
+            !readAt(fd, start, completeBytes).equals(bytes.subarray(0, completeBytes))) throw issue('INBOX_CHANGED');
+      }
+      if (clear || !writing) {
+        const length = fs.fstatSync(owner).size;
+        // 写标记本身也会遇到磁盘满。只清除此句柄完整写出或尚未写完的本次标记。
+        if (!owned() || length > stamp.length || (writing && length !== stamp.length) ||
+            !readAt(owner, 0, length).equals(stamp.subarray(0, length))) throw issue('INBOX_CHANGED');
+        fs.unlinkSync(mark);
+      }
+    } finally { fs.closeSync(owner); }
+  }
 }
 
-function monthOf(record, checkedDay) {
+function monthOf(record, checkedDay, times) {
   // Date.parse 会自动把 11 月 31 日归到 12 月。缺时区也无法稳定定位，保留原件等待核对。
   const date = typeof record?.at === 'string' &&
     /^(\d{4}-\d\d-\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.exec(record.at);
@@ -77,6 +186,7 @@ function monthOf(record, checkedDay) {
   }
   const d = new Date(record.at);
   if (!Number.isFinite(d.getTime()) || d.getFullYear() < 1000 || d.getFullYear() > 9999) throw issue('INBOX_INVALID');
+  if (times) times.push(d.getTime());
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
 }
 
@@ -91,16 +201,18 @@ function snapshot(file, expected, parsed = false) {
   return { file, key, lines: checkedRows(bytes, parsed) };
 }
 
-function checkedRows(bytes, parsed, omit) {
-  let n = 0, checkedDay;
+function checkedRows(bytes, parsed, omit, physical, times) {
+  let n = 0, checkedDay, index = -1;
   const lines = [];
   try {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     for (const raw of text.split(/\r?\n/)) {
+      index++;
       const line = raw.trim();
       if (!line || omit?.has(n++)) continue;
+      if (physical) physical.push(index);
       const event = JSON.parse(line);
-      const month = monthOf(event, checkedDay);
+      const month = monthOf(event, checkedDay, times);
       checkedDay = event.at.slice(0, 10);
       assertNoCoTKeys(event, 'memory-inbox');
       lines.push(parsed ? { event, month } : { line, month });
@@ -137,6 +249,24 @@ function additions(existing, groups) {
   return fresh;
 }
 
+// 正式月档不能暴露半行。只在同目录的独立副本上追加并刷新，重启时仍按原来源复核。
+// 临时件不是收件来源，不能凭文件名或时间重放它。
+function publishMonth(original, fresh) {
+  const file = original.file;
+  const next = file + '.' + crypto.randomUUID() + '.tmp';
+  if (original.key) fs.copyFileSync(file, next, fs.constants.COPYFILE_EXCL);
+  else fs.writeFileSync(next, '', { flag: 'wx', mode: 0o600 });
+  try {
+    if (original.key) verifyUnchanged({ file: next, key: original.key });
+    appendChecked(next, fresh.join('\n'));
+    verifyUnchanged(original);
+    fs.renameSync(next, file);
+  } catch (error) {
+    try { fs.unlinkSync(next); } catch {}
+    throw error;
+  }
+}
+
 function archive(sources, dir) {
   const byMonth = new Map();
   for (const [i, source] of sources.entries()) {
@@ -151,14 +281,14 @@ function archive(sources, dir) {
   // 两个源、涉及的各月先全部验证，不能把损坏的日期塞进当前月。
   const targets = [...byMonth.keys()].sort().map(month => {
     const original = snapshot(path.join(dir, month + '.jsonl'));
+    if (original.lines.some(row => row.month !== month)) throw issue('INBOX_INVALID');
     return { original, month, fresh: additions(original.lines, byMonth.get(month)) };
   });
   let archived = 0;
   const months = [];
   for (const { original, month, fresh } of targets) {
     if (!fresh.length) continue;
-    verifyUnchanged(original);
-    appendChecked(original.file, fresh.join('\n'));
+    publishMonth(original, fresh);
     archived += fresh.length;
     months.push(month);
   }
@@ -178,7 +308,10 @@ function archive(sources, dir) {
 
 export function archiveInboxFileByMonth(filePath, archiveDir) {
   if (!filePath || !requireFile(filePath)) return { archived: 0, months: [] };
-  return locked(path.dirname(archiveDir), () => archive([snapshot(filePath)], archiveDir));
+  return withInboxWriteLock(path.dirname(archiveDir), () => {
+    if (fs.lstatSync(pendingAppend(filePath), { throwIfNoEntry: false })) throw issue('INBOX_TEMP');
+    return archive([snapshot(filePath)], archiveDir);
+  });
 }
 
 const warned = new Set();
@@ -197,15 +330,182 @@ function sameFile(fd, file) {
   return info?.isFile() && info.dev === opened.dev && info.ino === opened.ino && info.ino !== 0n;
 }
 
-export function appendInboxRecord(paths, record, { maxBytes, onArchiveDeferred }) {
+// 旧版在第 4000 单元截断并另存脱敏整句摘要。新写者未再裁剪时可按收到的字复算，
+// 绝不从相同前缀猜同一封信，也不借重投改写旧原件。
+function sameInboundBody(row, record) {
+  if (row.text === record.text && row.original_text_hash === record.original_text_hash) return true;
+  const fragment = record.truncationUnknown === true && record.original_text_hash === undefined &&
+    typeof record.text === 'string' && record.text.length > 4000;
+  return (record.letter_hash || fragment) && !row.letter_hash && typeof row.original_text_hash === 'string' &&
+    row.text === sliceHead(record.text, 4000) + '…' && row.original_text_hash === computeTextHash(record.text);
+}
+
+// 仅实时私聊写者显式启用。同文、同秒、同号都不能单独证明重复。
+function sameInbound(row, record) {
+  if (row?.platform !== 'qq' || row.kind !== 'private' || row.private !== true || row.isSelf !== false ||
+      row.senderId !== record.senderId || row.conversationKey !== record.conversationKey ||
+      row.qqScope !== record.qqScope || row.messageId !== record.messageId ||
+      row.platformTimeSec !== record.platformTimeSec) return false;
+  // 旧分类只看标签，可能把手打的 [图片] 当附件，也会把文件名较长的附件算成文字。
+  // 仅兼容旧行可解释的差异，其余正文、原段类别、附件、引用等仍须逐项一致。
+  if (row.eventKind !== record.eventKind) {
+    if (row.segmentEnds !== undefined) return false;
+    const label = row.eventKind === 'media_only' && record.eventKind === undefined &&
+      /^(?:\[(?:图片|表情|转发消息|拍一拍|语音|动画表情|商城表情|视频|文件)(?:[^\]\n]{0,40})?\]\s*)+$/u.test(row.text);
+    const attachment = row.eventKind === undefined && record.eventKind === 'media_only' &&
+      Array.isArray(row.segmentOrder) && !row.segmentOrderIncomplete;
+    if (!label && !attachment) return false;
+  }
+  return sameInboundBody(row, record) &&
+      (row.segmentOrder === undefined || (JSON.stringify(row.segmentOrder) === JSON.stringify(record.segmentOrder) &&
+        row.segmentOrderIncomplete === record.segmentOrderIncomplete)) &&
+      (row.segmentEnds === undefined || JSON.stringify(row.segmentEnds) === JSON.stringify(record.segmentEnds)) &&
+      row.replyToMessageId === record.replyToMessageId && row.replyIncomplete === record.replyIncomplete &&
+      JSON.stringify(row.replyToMessageIds) === JSON.stringify(record.replyToMessageIds) &&
+      JSON.stringify(row.media) === JSON.stringify(record.media);
+}
+
+// 首次写入可能已经刷新正文，但最后一次 fsync 未得到确认。命中的活动卷和上一卷
+// 在锁内用同一个可刷新的文件重核行边界。其余卷不要求写权限，月档发布时已整卷刷新。
+function confirmReplay(file, reader, size, offset, bytes) {
+  const fd = fs.openSync(file, 'r+');
+  try {
+    const origin = fs.fstatSync(reader, { bigint: true });
+    const verify = () => {
+      const now = fs.fstatSync(fd, { bigint: true });
+      if (!sameFile(fd, file) || now.dev !== origin.dev || now.ino !== origin.ino || now.nlink !== 1n ||
+          now.size !== BigInt(size) || (offset && readAt(fd, offset - 1, 1)[0] !== 10) ||
+          !readAt(fd, offset, bytes.length).equals(bytes)) throw issue('INBOX_CHANGED');
+    };
+    verify();
+    fs.fsyncSync(fd);
+    verify();
+  } finally { fs.closeSync(fd); }
+}
+
+// 分块只定位规范写入的编号，正文始终按原行严格解码，不能在块边界切断原件。
+function exactInboundReplay(file, record, build, binding, confirm) {
+  const size = requireFile(file)?.size ?? 0;
+  if (!size) return false;
+  const prefix = '"messageId":"', needle = '"messageId":' + JSON.stringify(record.messageId);
+  const hash = typeof binding === 'string' && crypto.createHash('sha256');
+  const fd = fs.openSync(file, 'r');
+  try {
+    let found = false, carry = [];
+    for (let pos = 0; pos < size;) {
+      const part = readAt(fd, pos, Math.min(1024 * 1024, size - pos));
+      pos += part.length;
+      if (hash) hash.update(part);
+      const end = pos === size ? part.length : part.lastIndexOf(10) + 1;
+      if (!end) {
+        if (carry.length >= 8) throw issue('INBOX_INVALID');
+        carry.push(part);
+        continue;
+      }
+      const head = part.subarray(0, end);
+      const bytes = carry.length ? Buffer.concat([...carry, head]) : head;
+      carry = end === part.length ? [] : [part.subarray(end)];
+      if (!build && (found || !bytes.includes(needle))) continue;
+      // Latin-1 只用于保持字节偏移，不参与语义比较。
+      const raw = bytes.toString('latin1');
+      if (build) {
+        // 只用所有原件的平台秒上界排除更晚的来信。转义字段名不作此推断。
+        if (raw.includes('\\u')) build.latest = Infinity;
+        const times = /"platformTimeSec"\s*:\s*([\d.eE+-]+)/g;
+        for (let m; (m = times.exec(raw));) build.latest = Math.max(build.latest, Number(m[1]));
+        for (let p = raw.indexOf(prefix); p >= 0; p = raw.indexOf(prefix, p + 1)) {
+          const start = p + prefix.length;
+          const stop = raw.indexOf('"', start);
+          if (stop > start && stop - start <= 17) mayContain(build.bits, raw.slice(start, stop), true);
+        }
+      }
+      for (let p = raw.indexOf(needle); !found && p >= 0; p = raw.indexOf(needle, p + 1)) {
+        const from = raw.lastIndexOf('\n', p) + 1, to = raw.indexOf('\n', p);
+        const line = bytes.subarray(from, to < 0 ? bytes.length : to);
+        let row;
+        try { row = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line)); }
+        catch { continue; }
+        found = sameInbound(row, record);
+        if (found && confirm) {
+          const start = pos - part.length + end - bytes.length + from;
+          confirm(file, fd, size, start, bytes.subarray(from, to < 0 ? bytes.length : to + 1));
+        }
+      }
+    }
+    if (!sameFile(fd, file) || (hash && contentVersion(size, hash.digest('hex')) !== binding)) throw issue('INBOX_CHANGED');
+    return found;
+  } finally { fs.closeSync(fd); }
+}
+
+// 仅为短时间连续入站排除不可能的月档。整批共用至多 8 MiB 位图，无正文、编号或位置。
+// 位碰撞只会多读，不能代替原件。位图两分钟释放，仅留版本摘要和一个上界，不写盘。
+let batch;
+function mayContain(bits, id, add = false) {
+  const h = crc32(id);
+  const i = h & (bits.length - 1);
+  const mask = (1 << (h >>> 29)) | (1 << ((h >>> 26) & 7));
+  if (add) bits[i] |= mask;
+  return (bits[i] & mask) === mask;
+}
+function archiveView(paths) {
+  const before = inboxMonthFiles(paths).map(file => [file, sourceVersion(file)]);
+  return { before, version: crypto.hash('sha256', JSON.stringify(before)) };
+}
+
+function archivedReplay(paths, record, priorCheck) {
+  const { before, version } = archiveView(paths);
+  if (!before.length) return { version, found: false };
+  if (priorCheck?.version === version) return priorCheck;
+  const prior = batch?.version === version ? batch : null;
+  if (prior && (record.platformTimeSec > prior.latest ||
+      (prior.bits && typeof record.messageId === 'string' && !mayContain(prior.bits, record.messageId)))) return { version, found: false };
+  const build = prior?.bits ? null : { bits: Buffer.alloc(8 * 1024 * 1024), latest: 0 };
+  let found = false;
+  for (const [file, key] of before) {
+    if (!key) throw issue('INBOX_CHANGED');
+    if (exactInboundReplay(file, record, build, sourceReadBinding(file, key))) found = true;
+  }
+  if (archiveView(paths).version !== version) throw issue('INBOX_CHANGED');
+  if (build) {
+    clearTimeout(batch?.timer);
+    batch = { version, ...build, timer: setTimeout(() => { batch.bits = null; }, 120000).unref() };
+  }
+  return { version, found };
+}
+
+export function appendInboxRecord(paths, record, { maxBytes, onArchiveDeferred, checkReplay = false }) {
   assertNoCoTKeys(record, 'memory-inbox');
   monthOf(record);
   const body = JSON.stringify(record);
   const current = paths.inbox;
-  let notice, fd;
+  const strict = checkReplay && record.platform === 'qq' && record.kind === 'private' && record.private === true && record.isSelf === false &&
+    record.qqScope && record.conversationKey === 'private:' + record.senderId &&
+    /^-?[1-9]\d*$/.test(record.messageId) && Number.isSafeInteger(Number(record.messageId)) &&
+    Number.isSafeInteger(record.platformTimeSec) && record.platformTimeSec > 0;
+  // 月档首遍核对可能比进程锁的等待时间长。锁内重取完整来源版本，换件时重新核对。
+  let notice, fd, checked, seenReplay = false;
+  if (strict) {
+    try { checked = archivedReplay(paths, record); } catch { /* 轮转中或读失败，进锁后再核。 */ }
+  }
   try {
-    locked(paths.dir, () => {
+    const replay = withInboxWriteLock(paths.dir, () => {
+      const pending = fs.lstatSync(pendingAppend(current), { throwIfNoEntry: false });
       const older = current + '.1';
+      if (strict) {
+        const confirm = (...args) => {
+          seenReplay = true;
+          if (pending) throw issue('INBOX_TEMP');
+          confirmReplay(...args);
+        };
+        if (exactInboundReplay(current, record, null, null, confirm) ||
+            exactInboundReplay(older, record, null, null, confirm) ||
+            archivedReplay(paths, record, checked).found) {
+          seenReplay = true;
+          if (pending) throw issue('INBOX_TEMP');
+          return true;
+        }
+      }
+      if (pending) throw issue('INBOX_TEMP');
       if (requireFile(current)?.size > maxBytes) {
         try {
           const dir = paths.inboxArchiveDir || path.join(paths.dir, INBOX_ARCHIVE_DIR);
@@ -230,12 +530,18 @@ export function appendInboxRecord(paths, record, { maxBytes, onArchiveDeferred }
         fd = undefined;
       }
       if (fd === undefined) throw issue('INBOX_CHANGED');
-      appendChecked(fd, body);
+      appendChecked(fd, body, current);
       if (!sameFile(fd, current)) throw issue('INBOX_CHANGED');
     });
+    if (replay) return 'already_recorded';
     // 保持原句柄到刷新完成，哪怕文件已轮转。后继写者可以先排队写自己的行。
     // 月档仍在锁内刷新、复读，上一份轮转件只在此之后才能被替换。
     fs.fsyncSync(fd);
+  } catch (error) {
+    // 已经见过原件却未确认，桥接不能再把它当新答复。保留未决标记和旧错误契约。
+    if (seenReplay) throw Object.assign(issue(error?.code === 'INBOX_TEMP' ? 'INBOX_TEMP' : 'INBOX_REPLAY'),
+      { replayPending: true });
+    throw error;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
@@ -353,8 +659,8 @@ function fitsMonth(row, month, portable) {
 // Evidence only. Readers below validate all blocks, then sort by recorded
 // time. Maintenance, append, tape heads and cursors need the original view.
 const blockSize = 256 * 1024;
-function evidenceBlock(part, month, omit) {
-  const loadEvents = () => checkedRows(part, true, omit).map(row => {
+function evidenceBlock(part, month, omit, physical, times) {
+  const loadEvents = () => checkedRows(part, true, omit, physical, times).map(row => {
     if (month && !fitsMonth(row, month, true)) throw issue('INBOX_INVALID');
     return row.event;
   });
@@ -364,7 +670,7 @@ function evidenceBlock(part, month, omit) {
 // Same rule as additions(), applied without keeping the decoded corpus.
 // The checksum only picks a bucket. Compare every byte of the trimmed line,
 // including the exact JSON spelling, before treating a copy as an overlap.
-function overlaps(index, part, source, save, last) {
+function overlaps(index, part, source, save, last, seedOnly = false) {
   let omit, n = 0;
   for (let start = 0; start < part.length;) {
     const cut = part.indexOf(10, start);
@@ -389,7 +695,7 @@ function overlaps(index, part, source, save, last) {
       entry = { owner, offset, length: line.length, source, n: 0, max: 0, next: index.get(bucket) };
       index.set(bucket, entry);
     }
-    if (entry) {
+    if (entry && !seedOnly) {
       if (entry.source !== source) {
         entry.source = source;
         entry.n = 0;
@@ -405,6 +711,102 @@ function overlaps(index, part, source, save, last) {
   // A wholly covered block contains only padding and byte-identical rows
   // that will already be checked by an earlier stream.
   return (omit?.size ?? 0) === n ? false : omit;
+}
+
+// Large evidence tapes: only the current block and a bounded live index stay in
+// memory. A final page can re-read a selected block, never a stale offset.
+// The caller must consume the entire iterator before returning any evidence.
+function rangedEvidence(file, month, start, part, omit) {
+  const length = part.length;
+  const stamp = crypto.hash('sha256', part);
+  let physical;
+  function checkedBytes() {
+    if (!requireFile(file)) throw issue('INBOX_CHANGED');
+    const bytes = readAt(file, start, length);
+    if (crypto.hash('sha256', bytes) !== stamp) throw issue('INBOX_CHANGED');
+    return bytes;
+  }
+  const read = times => {
+    const bytes = part ?? checkedBytes();
+    part = null;
+    const indexes = physical ? undefined : [];
+    const events = evidenceBlock(bytes, month, omit, indexes, times).loadEvents();
+    // Only publish positions after every retained row passed the original
+    // UTF-8, time, month and content checks. Never cache any message body.
+    if (indexes) physical = Uint32Array.from(indexes);
+    return events;
+  };
+  function reload(positions) {
+    if (!physical || !Array.isArray(positions)) throw issue('INBOX_INVALID');
+    const wanted = [...new Set(positions)].sort((a, b) => a - b);
+    if (wanted.some(i => !Number.isSafeInteger(i) || i < 0 || i >= physical.length)) throw issue('INBOX_INVALID');
+    // Authenticate the ENTIRE block again, including omitted lines. UTF-8
+    // LF is always a single byte, even when neighboring characters are not.
+    // Positions count original lines, including every blank and overlap.
+    const bytes = checkedBytes();
+    const values = [];
+    let line = 0, offset = 0;
+    for (const index of wanted) {
+      while (line < physical[index]) {
+        offset = bytes.indexOf(10, offset) + 1;
+        if (!offset) throw issue('INBOX_CHANGED');
+        line++;
+      }
+      const end = bytes.indexOf(10, offset);
+      values[index] = JSON.parse(bytes.toString('utf8', offset, end < 0 ? length : end).trim());
+    }
+    return values;
+  }
+  const loadEvents = () => read();
+  // Use the exact instants from the successful calendar check only in
+  // this first pass. No Date objects or event fields are retained.
+  const dated = () => {
+    const times = [];
+    return { values: read(times), times };
+  };
+  return { month, loadEvents, load: loadEvents, dated, reload };
+}
+
+function* pagedEvidence(before, current, overlap) {
+  // Only a live or rotating line can require de-duplication. Seed the table
+  // with these lines without counting them, then count the matching archive
+  // copies in physical order. A hash hit still requires an exact byte match.
+  const live = before.length - 2;
+  const index = overlap ? new Map() : null;
+  if (index) for (const [file, version] of before.slice(live)) {
+    if (!version) continue;
+    const size = parseInt(version, 10);
+    if (requireFile(file)?.size !== size) throw issue('INBOX_CHANGED');
+    const bytes = readAt(file, 0, size);
+    if (contentVersion(size, crypto.hash('sha256', bytes)) !== version) throw issue('INBOX_CHANGED');
+    overlaps(index, bytes, -1, false, false, true);
+  }
+  for (const [source, [file, version]] of before.entries()) {
+    const stat = requireFile(file);
+    if (!stat && !version) continue;
+    if (!stat || stat.size !== parseInt(version, 10)) throw issue('INBOX_CHANGED');
+    const month = source < before.length - 2 ? path.basename(file, '.jsonl') : null;
+    const fd = fs.openSync(file, 'r');
+    try {
+      const hash = crypto.createHash('sha256');
+      let start = 0, carry = [];
+      for (let pos = 0; pos < stat.size;) {
+        const part = readAt(fd, pos, Math.min(blockSize, stat.size - pos));
+        hash.update(part);
+        pos += part.length;
+        const end = pos === stat.size ? part.length : part.lastIndexOf(10) + 1;
+        if (!end) { carry.push(part); continue; }
+        const head = part.subarray(0, end);
+        const chunk = carry.length ? Buffer.concat([...carry, head]) : head;
+        const omit = index ? overlaps(index, chunk, source, !!month, true) : null;
+        if (omit !== false) yield rangedEvidence(file, month, start, chunk, omit);
+        start += chunk.length;
+        carry = end === part.length ? [] : [part.subarray(end)];
+      }
+      if (contentVersion(stat.size, hash.digest('hex')) !== version) throw issue('INBOX_CHANGED');
+    } finally { fs.closeSync(fd); }
+  }
+  if (JSON.stringify(before) !== JSON.stringify(current())) throw issue('INBOX_CHANGED');
 }
 
 function evidenceBlocks(before) {
@@ -445,7 +847,7 @@ function evidenceBlocks(before) {
 
 // 以写者实际使用的归档次序，预演“现在轮转会得到什么”。轮转件复制到月档不会改变该月的前缀。
 // 一次维护的两个读者共用这份只读输入，分别保存自己的进度。没有为读创建锁文件。
-export function readInboxJournal(paths, { heads = true, portable = false, evidenceOnly = false } = {}) {
+export function readInboxJournal(paths, { heads = true, portable = false, evidenceOnly = false, sequential = false } = {}) {
   if ((portable && heads) || (evidenceOnly && !portable)) throw issue('INBOX_INVALID');
   const files = () => [...inboxMonthFiles(paths), paths.inbox + '.1', paths.inbox];
   const version = list => list.map(file => [file, sourceVersion(file, { digest: true })]);
@@ -453,6 +855,14 @@ export function readInboxJournal(paths, { heads = true, portable = false, eviden
     try {
       const list = files(), before = version(list), versions = new Map(before);
       if (evidenceOnly) {
+        if (sequential) {
+          const sizes = before.map(([, key]) => key ? parseInt(key, 10) : 0);
+          const liveBytes = sizes.at(-1) + sizes.at(-2);
+          const overlap = liveBytes > 0 && sizes.filter(Boolean).length > 1;
+          if (sizes.reduce((a, b) => a + b, 0) > 16 * 1024 * 1024 &&
+              (!overlap || liveBytes <= 8 * 1024 * 1024))
+            return { streams: pagedEvidence(before, () => version(files()), overlap) };
+        }
         const chunks = evidenceBlocks(before);
         if (chunks) {
           if (JSON.stringify(before) !== JSON.stringify(version(files()))) continue;
@@ -645,7 +1055,7 @@ export function verifiedOldTurns(record, entry) {
         accountScopeOf(row) !== accountScopeOf(record) || !inboxPrivate(row) || rawOnlyMessage(row) ||
         row.replyToMessageId || row.replyToMessageIds || row.replyIncomplete || row.wakeReason ||
         row.original_text_hash || (legacy && row.messageId != null)) return null;
-    const role = inboxAuthor(row);
+    const role = receivedAuthor(row);
     if (role !== 'self' && role !== 'owner') return null;
     const name = String(row.sender ?? '').trim();
     const speaker = role === 'self' ? '我' : name ? attributionName(name) : '他';

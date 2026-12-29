@@ -28,14 +28,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { sliceHead, wellFormed } from './safe-text.js';
-import { attributionName, computeTextHash, judgmentReference, readTracesWithIntegrityCheck, validTextHash, originalTextRef, dialogueRef } from './memory-trace.js';
+import { cardSourceKey } from './autobiography/source.mjs';
+import { attributionName, computeTextHash, deepJudgmentVersion, judgmentReference, readTracesWithIntegrityCheck, validTextHash, originalTextRef, dialogueRef } from './memory-trace.js';
 import { noteReference } from './soul-notes.mjs';
 import { commitDialogue, drainInternal, hasPendingEvents, queueInternal, recoverDialogue } from './memory-event-recovery.js';
 export { INTERNAL_PENDING_FILE } from './memory-tape-fields.js';
-import { isPurged, blockedByPurge, inboxReadPolicy, attachClippedSources, loadSovereigntyForMemoryDir } from './memory-sovereignty.js';
+import { isPurged, blockedByPurge, inboxReadPolicy, stagedPurgeMatches, loadSovereigntyForMemoryDir } from './memory-sovereignty.js';
 import { WRITER_LOCK_FILE, acquireMemoryWriterLock } from './memory-consolidate.js';
 import { phenomenologyOf } from './memory-phenomenology.js';
-import { assertNoCoTKeys, inboxAuthor, inboxPrivate, rawOnlyMessage, inboxReplyFields, inboxSendFields, storedSendFields, sendLabel, validStoredReplies } from './memory-tape-fields.js';
+import { assertNoCoTKeys, inboxAuthor, receivedAuthor, inboxPrivate, rawOnlyMessage, inboxReplyFields, inboxSendFields, storedSendFields, sendLabel, validStoredReplies } from './memory-tape-fields.js';
 import { planInboxRead } from './memory-inbox.js';
 
 export const EST_STAGING_FILE = '.est-staging.json';
@@ -110,7 +111,7 @@ const legacyRef = Symbol('legacyRef');
 function authorFields(item, staged = false) {
   // 新暂存保留冲突。旧暂存只有两个布尔，不能再从早先补的“某人”推断昵称。
   const attribution = staged && item.attribution === 'conflict' && item.isSelf === null
-    ? 'conflict' : inboxAuthor(item);
+    ? 'conflict' : staged ? inboxAuthor(item) : receivedAuthor(item);
   const isOwner = attribution === 'owner';
   const isSelf = attribution === 'self' ? true : isOwner ? false : null;
   const name = staged ? item.speaker : item.sender;
@@ -430,12 +431,12 @@ export function ingestMessagesToTraces({
     // 她真删过的那句话如果还躺在 inbox / staging 里，不许借事件原迹复活
     const sovereignty = loadSovereigntyForMemoryDir(dir);
     if (sovereignty.warnings?.length) throw Error('原迹权限未能核对');
-    if (sovereignty.purgedHashes.size) attachClippedSources(dir, sovereignty, Object.values(state.open).flat());
+    const purgedOpen = stagedPurgeMatches(dir, sovereignty, Object.values(state.open).flat());
     const limits = inboxReadPolicy(sovereignty, journal ? [] : lines);
     const excluded = m => limits.blocks(m) || isPurged(m, sovereignty);
     for (const conv of Object.keys(state.open)) {
       // 原迹成功而梗概或暂存失败时，上次的未闭合片段可能已经被封存。
-      state.open[conv] = state.open[conv].filter(m => !rawOnlyMessage(m) && !excluded(m) && !evidence.has(m.ref)
+      state.open[conv] = state.open[conv].filter(m => !purgedOpen.has(m) && !rawOnlyMessage(m) && !excluded(m) && !evidence.has(m.ref)
         && !evidence.has(messageIdentity(m))).map(m => ({ ...m, ...authorFields(m, true) }));
     }
 
@@ -514,7 +515,7 @@ const INTERNAL_PRIVACY = Object.freeze(['private_self', 'shared_with_owner']);
  * @param {{text:string, privacy_domain?:'private_self'|'shared_with_owner', kind?:string, withGist?:boolean, now?:number}} input
  * @returns {{trace:object|null, gist:object|null, queued?:boolean}} 写锁等不到时 queued:true（排进队列，下一个写者补写）
  */
-export function recordInternalTrace(dirOrCharacter, { text = '', privacy_domain = 'private_self', kind = 'reflection', withGist = true, wakeReason = '', parentId = '', judgmentSource = null, noteSource = null, now = Date.now(), lockWaitMs = 1500 } = {}) {
+export function recordInternalTrace(dirOrCharacter, { text = '', privacy_domain = 'private_self', kind = 'reflection', withGist = true, wakeReason = '', parentId = '', judgmentSource = null, judgmentVersion = '', noteSource = null, now = Date.now(), lockWaitMs = 1500 } = {}) {
   const base = String(dirOrCharacter ?? '');
   const dir = path.basename(base) === 'memory' ? base : path.join(base, 'memory');
   const body = wellFormed(text).trim();
@@ -528,6 +529,7 @@ export function recordInternalTrace(dirOrCharacter, { text = '', privacy_domain 
     ...(wake_reason ? { wakeReason: wake_reason } : {}),
     ...(parent_id ? { parentId: parent_id } : {}),
     ...(judgmentSource ? { judgmentSource } : {}),
+    ...(judgmentVersion && { judgmentVersion }),
     ...(noteSource && { noteSource }),
     at: iso(now),
   };
@@ -550,7 +552,7 @@ export function recordInternalTrace(dirOrCharacter, { text = '', privacy_domain 
 }
 
 function internalInput(item) {
-  const { text, kind, at, privacy_domain, wakeReason, parentId, judgmentSource, noteSource } = item;
+  const { text, kind, at, privacy_domain, wakeReason, parentId, judgmentSource, judgmentVersion, noteSource } = item;
   const body = wellFormed(text).trim();
   const fullHash = body.length > 2000 ? computeTextHash(body) : item.text_hash;
   const payload = { text: sliceHead(body, 2000), kind: String(kind || 'reflection'),
@@ -561,6 +563,7 @@ function internalInput(item) {
     ...(wakeReason ? { wake_reason: sliceHead(String(wakeReason).trim(), 80) } : {}),
     ...(parentId ? { parent_id: sliceHead(String(parentId).trim(), 120) } : {}),
     ...(judgmentSource ? { judgment_source: judgmentSource } : {}),
+    ...(judgmentVersion && { judgment_version: judgmentVersion }),
     ...(noteSource && { note_source: noteSource }),
   };
   assertNoCoTKeys(payload, 'trace.payload');
@@ -577,6 +580,10 @@ function internalOutline(trace) {
 
 /** 她在本子里写下 / 改了一条「相信」或「线程」之后，顺手留一条内源原迹（私密）。失败不影响本子本身。 */
 export function traceSoulNote(memoryDir, { section, action, entry } = {}) {
+  // Detached excerpts do not have the whole edition graph at read time.
+  // Keep dependent text only in the verified notebook, including on close.
+  if (section === 'beliefs' && entry?.basis) return null;
+  if (entry?.quote_held) return null; // 读者看到的占位说明不能变成她写的原迹
   if (!['beliefs', 'threads'].includes(section) || !['add', 'update', 'close'].includes(action) || !entry?.text) return null;
   const label = section === 'beliefs' ? '相信' : '线程';
   const state = { tentative: '·待核，暂不采信', retired: '·已放下', done: '·已结', paused: '·已暂停' }[entry.status]
@@ -597,24 +604,38 @@ export function traceSoulNote(memoryDir, { section, action, entry } = {}) {
 }
 
 /** memory_judge 里标了 deep_reflection 的那几次判断：各留一条内源原迹（私密）。 */
-export function traceDeepReflections(memoryDir, entries = [], card = null) {
+export function traceDeepReflections(memoryDir, entries = [], card = null, archiveRows = null) {
   const records = new Map();
   for (const r of Array.isArray(card?.records) ? card.records : []) {
     if (typeof r?.id !== 'string' || !r.id.trim()) continue;
     records.set(r.id, records.has(r.id) ? null : r);
   }
+  // 仅热卡已退场时，沿用本次写判断所核的同一份全档。缺签、重号和
+  // 热卡内容不符都不另寻代本。只保留本次所需的指向，不把旧原话再抄进深思。
+  const selected = (Array.isArray(entries) ? entries : []).filter(e => e?.trigger_type === 'deep_reflection');
+  const wanted = new Set(selected.filter(e => e.recorded_source && !records.has(e.id)).map(e => e.id));
+  const archived = new Map();
+  if (wanted.size && Array.isArray(archiveRows)) {
+    for (const row of archiveRows) {
+      if (wanted.has(row?.id)) archived.set(row.id, archived.has(row.id) ? null : row);
+    }
+  }
   const out = [];
-  for (const entry of Array.isArray(entries) ? entries : []) {
-    if (entry?.trigger_type !== 'deep_reflection') continue;
-    const record = records.get(String(entry.id));
-    const about = record ? `「${clip(record.text ?? record.title ?? entry.id, 30)}」` : entry.id;
+  for (const entry of selected) {
+    const hot = records.get(String(entry.id)), candidate = hot ?? archived.get(entry.id);
+    const marked = entry.reviewed_source ?? entry.recorded_source;
+    const bound = candidate && marked && marked === cardSourceKey(candidate);
+    const record = bound ? candidate : !marked ? hot : null;
+    const about = record && hot ? `「${clip(record.text ?? record.title ?? entry.id, 30)}」`
+      : record ? '当时那条归档记忆' : marked ? '当时那条记忆' : entry.id;
     const score = entry.importance === null || entry.importance === undefined ? '' : `（${entry.importance} 分）`;
+    const judgmentSource = judgmentReference(entry.id, record);
+    const text = `对${about}想了很久${score}：${entry.why || '没写理由'}${entry.mismatch_note ? ` —— 和以前不一样的地方：${entry.mismatch_note}` : ''}`;
+    const judgmentVersion = bound ? deepJudgmentVersion(entry, judgmentSource, text) : '';
     out.push(recordInternalTrace(memoryDir, {
-      text: `对${about}想了很久${score}：${entry.why || '没写理由'}${entry.mismatch_note ? ` —— 和以前不一样的地方：${entry.mismatch_note}` : ''}`,
-      privacy_domain: 'private_self',
-      kind: 'memory_judge.deep_reflection',
-      // 复制过摘录的私密原迹仍依赖原件。排队和补写都保留同一来源，不再靠猜测正文来关联。
-      judgmentSource: judgmentReference(entry.id, record),
+      text, privacy_domain: 'private_self', kind: 'memory_judge.deep_reflection',
+      // 引文的归属和当时的判断分别核对。排队到下次开机才补写，仍只指原来的那一版。
+      judgmentSource, judgmentVersion,
     }));
   }
   return out;

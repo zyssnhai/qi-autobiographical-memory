@@ -50,6 +50,18 @@ function changes(before, row) {
   return fields.filter(Boolean).join('、') || '续记';
 }
 
+// Chapters include both endpoints. A changes query excludes its since
+// instant. A later naming date must not extend a closed period.
+function judgmentQuery(range) {
+  const start = Date.parse(range.from);
+  const until = Math.min(range.knownAt ? Date.parse(range.knownAt) : Infinity, range.to ? Date.parse(range.to) : Infinity);
+  if (until < start) return '\n  截至所选时刻尚未进入此段';
+  const query = { mode: 'changes', since: new Date(start - 1).toISOString(), receipts: true };
+  if (Number.isFinite(until)) query.knownAt = new Date(until).toISOString();
+  if (query.since.length !== 24 || (query.knownAt && query.knownAt.length !== 24)) return '';
+  return '\n  段内判断 ' + JSON.stringify(query);
+}
+
 function browse(input, now) {
   const { memoryDir, chapter_id: id, known_at, view_version: through, read_cursor: cursor, on_day: onDay,
     include_retired: includeRetired = false, include_window: bounds = false } = input;
@@ -77,20 +89,26 @@ function browse(input, now) {
   let read_cursor;
   for (let i = offset; i < rows.length; i++) {
     const row = rows[i];
+    const range = bounds && chapterWindow(row, knownAt);
+    const query = range ? judgmentQuery(range) : '';
     const line = '\n' + [row.chapter_id, '第 ' + row.version + ' 版', '记入 ' + chapterTime(row),
       history && changes(rows[i - 1], row), row.status === 'retired' && '已放下', quote(row.title), span(row),
-      bounds && '取证时间窗 ' + JSON.stringify(chapterWindow(row, knownAt)),
+      range && '取证时间窗 ' + JSON.stringify(range),
       (!row.start_day || (row.end_at && !row.end_day)) && '早期日期按本机时区换算',
       row.note && '说明 ' + quote(row.note), row.change_reason && '当次理由 ' + quote(row.change_reason),
     ].filter(Boolean).join(' · ');
-    if (i - offset >= 12 || text.length + line.length > 3800) {
+    // A long legacy row that fit the original page keeps priority over the optional query.
+    if (i - offset >= 12 || text.length + line.length + (i === offset ? 0 : query.length) > 3800) {
       if (i === offset) return fail('CHAPTER_LIMIT', '有一条旧记录过长。', '请核原件，未把片段当成整条。');
       read_cursor = sign(i);
-      text += '\n【尚未读完】保留原条件，加 read_cursor=' + read_cursor;
       break;
     }
     text += line;
+    if (text.length + query.length <= 3800) text += query;
   }
+  const hint = '\n如列出段内判断，可另交 episode 逐版查相信本。用 refs=[该版判断复核码]，有理由可用 retell、fromField=why。没留理由或换说法，可用 timeline、clock=recorded、direction=before 查记入前五分钟。需要时可另给 from，最多回看一天。保留原 knownAt。相近不证明出处。';
+  if (bounds && rows.length && text.length + hint.length <= 3800) text += hint;
+  if (read_cursor) text += '\n【尚未读完】保留原条件，加 read_cursor=' + read_cursor;
   return view.current() ? { ok: true, text, ...(read_cursor && { read_cursor }) } : changed();
 }
 

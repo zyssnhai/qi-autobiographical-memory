@@ -147,8 +147,15 @@ function visibleEvents(relPath, { sovereigntyState, context } = {}) {
       ...(event.history_only && { history_only: true }),
     };
     const expectsBoth = event.alignment_status !== 'her_only';
-    if (!her || her.hidden || his?.hidden || event.alignment_status === 'partial' || !allowed(event.topic)
-      || Boolean(his) !== expectsBoth) return partialRelationship(out, her, his);
+    const partial = !her || her.hidden || his?.hidden || event.alignment_status === 'partial' || !allowed(event.topic)
+      || Boolean(his) !== expectsBoth;
+    const shown = partial ? partialRelationship(out, her, his) : out;
+    // 只从各栏本次可见、已绑定的原件取来路。即使不能比较两边，仍保留该栏提示。
+    for (const [field, row] of [['her_basis', a], ['his_basis', b]]) {
+      const kind = row?.provenance?.source_type;
+      if (['external_hearsay', 'first_hand_internal', 'recoded_inference'].includes(kind)) shown[field] = kind;
+    }
+    if (partial) return shown;
     const { alignment_note, aligned_from_version } = event;
     if (his) out.source_check = sourceCheck(a, b);
     if (event.alignment_status === 'aligned') {

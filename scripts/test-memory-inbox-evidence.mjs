@@ -5,10 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { hash } from 'node:crypto';
-import { appendMemoryInboxEvent, resolveMemoryCardPaths } from '../src/memory-card.js';
+import { appendMemoryInboxEvent, createEmptyCard, ingestInboxLines, resolveMemoryCardPaths } from '../src/memory-card.js';
+import { filterOwnerShareableTape } from '../src/memory-tape-fields.js';
 import { ingestMessagesToTraces } from '../src/memory-est.js';
 import { readInboxJournal } from '../src/memory-inbox.js';
 import { readInboxEvidence } from '../src/memory-inbox-evidence.js';
+import { recallEpisode } from '../src/memory-autobiography.js';
+import { runMemorySovereignty } from '../src/memory-sovereignty-tool.js';
 import { appendPurgeBarrier, appendSovereigntyEvent, emptySovereigntyState, loadSovereigntyForMemoryDir,
   inboxVersion, messageKeysOf, recordRecalledMessage, sovereigntyPathsFor } from '../src/memory-sovereignty.js';
 import { computeTextHash, sourceVersion } from '../src/memory-trace.js';
@@ -49,6 +52,139 @@ function box(t) {
   });
   return { memoryDir, files, ask, get, raw, hide, purgeBarriersPath, sovereigntyPath };
 }
+
+const preserve = { preserveLetter: true };
+function readLetter(f, word, cursor) {
+  return recallEpisode({ memoryDir:f.memoryDir, account, originalAccount:account, key,
+    query:{cues:[word], ...(cursor && {cursor})} });
+}
+const continuation = result => result.text?.match(/\ba1\.\d+\.\d+\.[a-f0-9]{32}\b/)?.[0];
+test('长信保全 · 四千字后反义、四万边界、轮转、重开、逐页读回不写原件', t => {
+  const f=box(t);
+  const cues=['当时已经同意','当时没有同意','末页改口'];
+  const bodies=[...cues.slice(0,2).map(s=>'潮'.repeat(4090)+s+'灯'.repeat(400)),
+    '羽'.repeat(3897)+'🌙'+'雨'.repeat(36097)+cues[2]];
+  assert.equal(bodies[2].length,40000);
+  for (const [i,body] of bodies.entries()) assert.equal(appendMemoryInboxEvent(f.files,msg(i,body),{...preserve,maxBytes:1}),true);
+  assert.equal(f.get().length,3);
+  const before=inboxVersion(f.memoryDir);
+  for(const [i,word] of cues.entries()) {
+    let cursor, text='', pages=0;
+    const ids=new Set();
+    do {
+      const result=readLetter(f,word,cursor);
+      assert.ok(result.ok,result.code);
+      assert.ok(result.text.length<=6000 && ++pages<30);
+      const lines=result.text.split('\n');
+      for (const [n,line] of lines.entries()) {
+        const id=line.match(/\bin_[a-f0-9]{32}\b/)?.[0];
+        if(!id) continue;
+        ids.add(id);
+        const piece=JSON.parse(lines[n+1]);
+        assert.ok(piece.isWellFormed());
+        text+=piece;
+      }
+      cursor=continuation(result);
+    } while(cursor);
+    t.diagnostic(`letter ${i}: units=${text.length}, pages=${pages}`);
+    assert.equal(ids.size,1);
+    assert.ok(text===bodies[i]);
+  }
+  assert.equal(inboxVersion(f.memoryDir),before);
+  assert.equal(f.get({account:accountKey('999')}).length,0);
+});
+
+for (const kind of ['recall','shield','purge','changed']) test('长信保全 · 翻页时原件或权限变化即停 / '+kind,t=>{
+  const f=box(t), word='保全线索', row=msg(1,word+'潮'.repeat(9000)+'末尾密封');
+  assert.ok(appendMemoryInboxEvent(f.files,row,preserve));
+  const first=readLetter(f,word);
+  const cursor=continuation(first);
+  assert.ok(cursor && !first.text.includes('末尾密封'));
+  if(kind==='recall')recordRecalledMessage(f.memoryDir,{messageId:row.messageId,conversationKey:key,qqScope:account});
+  if(kind==='shield')f.hide('mem_hidden',{message_keys:messageKeysOf(row)});
+  if(kind==='purge')appendPurgeBarrier(f.purgeBarriersPath,{origin:'her',target_id:'mem_purge',target_content_hash:computeTextHash(row.text)});
+  if(kind==='changed'){
+    const raw=fs.readFileSync(f.files.inbox,'utf8');
+    fs.writeFileSync(f.files.inbox,raw.replace('末尾密封','末尾变更'));
+  }
+  const later=readLetter(f,word,cursor);
+  assert.ok(!later.ok && !JSON.stringify(later).includes('末尾'));
+  assert.equal(f.get().length,0);
+});
+
+test('长信保全 · 真实原迹入口真删后，另一封同首尾的原件仍可查',t=>{
+  const f=box(t);
+  const messages=['同意借出','没有借出'].map((word,i)=>msg(i+1,'甲'.repeat(4200)+word+'。'+'乙'.repeat(500)));
+  for (const row of messages) assert.ok(appendMemoryInboxEvent(f.files,row,preserve));
+  const saved=fs.readFileSync(f.files.inbox,'utf8').trim().split('\n').map(JSON.parse);
+  const traces=saved.map(row=>ingestMessagesToTraces({memoryDir:f.memoryDir,messages:[row],now:start+60000,flushAll:true}).committed[0].trace);
+  assert.equal(traces[0].payload.turns[0].text.length,600);
+  assert.ok(traces[0].payload.turns[0].text_hash===computeTextHash(messages[0].text));
+  assert.equal(f.get().length,2);
+  const result=runMemorySovereignty({memoryDir:f.memoryDir,id:traces[0].trace_id,action:'purge',confirm_irreversible:true});
+  assert.ok(result.ok && result.executed);
+  const remaining=f.get();
+  assert.equal(remaining.length,1);
+  assert.ok(remaining[0].text===messages[1].text);
+  assert.ok(!fs.readFileSync(f.purgeBarriersPath,'utf8').includes('同意借出'));
+});
+
+test('长信保全 · 长度、脱敏、旧件与非主人分开；不接收外来校验值',t=>{
+  const f=box(t),body='雨'.repeat(4100)+'合成尾句';
+  for(const [i,patch] of [{},{qqScope:undefined},{messageId:undefined},{isOwner:false},{media:[{kind:'image'}]},
+    {private:false},{replyIncomplete:true},{platform:'pet'},{sensitive:true},{text:'字'.repeat(40001)}].entries()) {
+    const row=msg(i,body,{...patch,letter_hash:'forged'});
+    assert.ok(appendMemoryInboxEvent(f.files,row,preserve));
+    const saved=JSON.parse(fs.readFileSync(f.files.inbox,'utf8').trim().split('\n').at(-1));
+    if(i===0) assert.ok(saved.letter_hash && saved.letter_hash!=='forged' && saved.text===body);
+    else assert.ok(!saved.letter_hash && saved.original_text_hash && saved.text.length<=4001);
+  }
+  assert.ok(appendMemoryInboxEvent(f.files,msg(31,body+' password=NONREAL_SAMPLE_VALUE'),preserve));
+  assert.ok(!fs.readFileSync(f.files.inbox,'utf8').includes('NONREAL_SAMPLE_VALUE'));
+  assert.equal(f.get().length,1);
+});
+
+test('长信保全 · 缺段只存收到的脱敏片段，不作完整长信、原话、热卡、原迹或共享底片', t => {
+  const f = box(t);
+  const bodies = ['潮'.repeat(3999) + '甲', '潮'.repeat(3999) + '甲乙', '潮'.repeat(3999) + '🌙',
+    '潮'.repeat(39999) + '乙', '潮'.repeat(4100) + ' password=NONREAL_SAMPLE_VALUE 末句'];
+  for (const [i, text] of bodies.entries()) {
+    const input = msg(i, text, { textTruncated: true, letter_hash: 'forged', platformTimeSec: start / 1000 });
+    const options = { ...preserve, checkReplay: true };
+    assert.equal(appendMemoryInboxEvent(f.files, input, options), true);
+    assert.equal(appendMemoryInboxEvent(f.files, input, options), 'already_recorded');
+  }
+  const lines = fs.readFileSync(f.files.inbox, 'utf8').trim().split('\n');
+  const rows = lines.map(JSON.parse);
+  assert.equal(rows.length, bodies.length);
+  for (const [i, row] of rows.entries()) {
+    assert.ok(row.text === bodies[i].replace('NONREAL_SAMPLE_VALUE', '[已隐藏]'));
+    assert.ok(row.truncationUnknown === true && !row.letter_hash && !row.original_text_hash);
+  }
+  assert.equal(f.get().length, 0);
+  assert.equal(filterOwnerShareableTape(rows).kept.length, 0);
+  const card = createEmptyCard();
+  ingestInboxLines(card, lines, {}, start + 60000);
+  assert.equal(card.records.length, 0);
+  assert.equal(ingestMessagesToTraces({ memoryDir: f.memoryDir, messages: rows,
+    now: start + 60000, flushAll: true }).committed.length, 0);
+});
+
+test('长信保全 · 缺段不放宽上限、来源或权限，通用写者和自定义限长保持原预算', t => {
+  const f = box(t);
+  for (const [i, patch] of [{}, {}, { text: '云'.repeat(40001) }, { privacyDomain: 'private_self' },
+    { privacy_domain: 'external_third_party' }, { shielded: true }, { recalled: true }, { sensitive: true },
+    { isOwner: false }, { qqScope: undefined }, { messageId: undefined }, { kind: 'group' },
+    { conversationKey: 'private:999' }, { replyIncomplete: true }, { media: [{ kind: 'image' }] }].entries()) {
+    const row = msg(i, '云'.repeat(4100), { truncationUnknown: true, ...patch });
+    const options = i === 0 ? {} : i === 1 ? { ...preserve, maxChars: 800 } : preserve;
+    assert.equal(appendMemoryInboxEvent(f.files, row, options), true);
+    const saved = JSON.parse(fs.readFileSync(f.files.inbox, 'utf8').trim().split('\n').at(-1));
+    assert.ok(saved.text === '云'.repeat(i === 1 ? 800 : 4000) + '…');
+    assert.ok(saved.truncationUnknown && !saved.letter_hash && saved.original_text_hash === computeTextHash(row.text));
+  }
+  assert.equal(f.get().length, 0);
+});
 
 test('同前 600 字和同尾也能取回中段，隔着问题只按明确的单一引用回指，不改原件', t => {
   const f = box(t);
@@ -639,6 +775,82 @@ test('有已核摘要时按本次实际读到的字节核对，错版不能进�
   assert.equal(archiveSource(file).rows[0].id, 'old');
 });
 
+// Exercise the actual >16 MiB, single-pass branch. Spaces are legal JSONL
+// padding, so the unpadded fixture supplies an exact result to compare.
+test('长月存档分段读完再交证据，轮转重叠仅按同字节的最大次数折叠', t => {
+  const f = box(t);
+  const a = msg(1, '海风经过风铃 🎐');
+  const b = msg(2, '旧信中的回声', { ...self, replyToMessageId: a.messageId });
+  const c = msg(3, '后来收到另一封信');
+  const archive = path.join(f.files.inboxArchiveDir, '2026-12.jsonl');
+  const live = f.files.inbox, rot = live + '.1';
+  const raw = rows => rows.map(x => JSON.stringify(x)).join('\n');
+  f.raw([a, b], archive);
+  f.raw([a, b], rot);
+  f.raw([a, b, c]);
+  const opts = { memoryDir: f.memoryDir, account, originalAccount: account, key };
+  const find = () => readInboxEvidence(opts, Infinity, { mode: 'find', cues: ['旧信'] }, 8);
+  const expected = f.get(), match = find();
+  assert.deepEqual(expected.map(r => r.text), [a.text, b.text, c.text]);
+  assert.equal(match.ok, true);
+  assert.ok(match.rows.some(r => r.text === b.text));
+  const block = 256 * 1024;
+  const pre = raw([a]).split('🎐')[0];
+  const front = '\uFEFF' + ' '.repeat(block - Buffer.byteLength('\uFEFF' + pre) - 1);
+  const pad = (' '.repeat(block - 1) + '\n').repeat(64);
+  const head = front + raw([a]) + '\r\n' + pad;
+  fs.writeFileSync(archive, head + raw([b]));
+  const journal = () => readInboxJournal(f.files, { heads: false, portable: true, evidenceOnly: true, sequential: true });
+  assert.equal(typeof journal().streams.next, 'function');
+  assert.deepEqual(f.get(), expected);
+  assert.deepEqual(find(), match);
+  f.raw([a, b, a], rot);
+  assert.deepEqual(f.get(), expected.slice(2));
+  f.raw([a, b], rot);
+  fs.appendFileSync(live, raw([b]).replace('{', '{ '));
+  assert.deepEqual(f.get(), expected.filter(r => r.text !== b.text));
+  f.raw([a, b, c]);
+  // If a result needs an earlier block after selection, changing even one
+  // same-size line in that block must abort instead of showing stale data.
+  let selected;
+  for (const part of journal().streams) {
+    const values = part.loadEvents();
+    if (values.some(v => v.text === b.text)) selected = part;
+  }
+  assert.ok(selected);
+  assert.deepEqual(selected.loadEvents().map(v => v.text), [b.text]);
+  fs.writeFileSync(archive, head + raw([b]).replace('旧信', '新信'));
+  assert.throws(() => selected.loadEvents(), { code: 'INBOX_CHANGED' });
+  fs.writeFileSync(archive, head + raw([b]));
+  const reading = journal().streams;
+  assert.ok(reading.next().value.loadEvents().length);
+  fs.appendFileSync(live, '\n');
+  assert.throws(() => { for (const part of reading) part.load(); }, { code: 'INBOX_CHANGED' });
+  assert.deepEqual(find(), match);
+  fs.appendFileSync(archive, '\n' + raw([{ ...a, at: '2026-11-12T00:00:00Z' }]));
+  assert.equal(find().code, 'INBOX_UNVERIFIED');
+});
+
+test('长单档有损坏尾行时，命中、未命中和不读正文均不得返回局部结果', t => {
+  const f = box(t);
+  const a = msg(1, '码头边的海风');
+  const opts = { memoryDir: f.memoryDir, account, originalAccount: account, key };
+  const padding = (' '.repeat(262143) + '\n').repeat(65);
+  const body = JSON.stringify(a) + '\n' + padding;
+  fs.writeFileSync(f.files.inbox, body);
+  const lookup = (when, keyword) => readInboxEvidence(opts, when, { mode: 'find', cues: [keyword] }, 2);
+  assert.equal(lookup(Infinity, '海风').rows[0].text, a.text);
+  for (const tail of ['{', Buffer.from([0xed, 0xa0, 0xbf]), JSON.stringify({ ...a, extra: { reasoning: '不可引入' } })]) {
+    fs.writeFileSync(f.files.inbox, body);
+    fs.appendFileSync(f.files.inbox, tail);
+    for (const [when, keyword] of [[Infinity, '海风'], [Infinity, '兰花'], [null, '海风']]) {
+      const result = lookup(when, keyword);
+      assert.equal(result.code, 'INBOX_UNVERIFIED');
+      assert.doesNotMatch(JSON.stringify(result), /码头|不可引入/);
+    }
+  }
+});
+
 test('超大单份跨块核全，整行 UTF-8、终行无换行、错月、坏尾和同号歧义都与原入口一致', t => {
   const f = box(t);
   const a = msg(1, '先收到的风铃 🎐');
@@ -759,4 +971,43 @@ test('分块重核实际字节，整份轮转件同文也不能掩盖临时错�
   assert.equal(f.ask().code, 'INBOX_UNVERIFIED');
   fs.writeFileSync(file, bytes);
   assert.deepEqual(f.get(), expected);
+});
+
+test('按位置读回只限同一块内已全核过的行。留白、去重、换行和无终行都不改编号，换掉未选行仍拒绝', t => {
+  const f = box(t);
+  const a = msg(1, '船头🎐');
+  const b = msg(2, '岸边');
+  const c = msg(3, '船桨');
+  const j = row => JSON.stringify(row);
+  const archive = path.join(f.files.inboxArchiveDir, '2026-12.jsonl');
+  f.raw([a], archive);
+  const padding = (' '.repeat(262143) + '\n').repeat(65);
+  fs.appendFileSync(archive, padding);
+  const head = '\uFEFF\r\n' + j(a) + '\r\n\t \n \u3000';
+  const initial = head + j(b) + '  \r\n\n' + j(c);
+  fs.writeFileSync(f.files.inbox, initial);
+  const journal = () => readInboxJournal(f.files, { heads: false, portable: true, evidenceOnly: true, sequential: true });
+  let chosen;
+  for (const part of journal().streams) {
+    assert.throws(() => part.reload([0]));
+    const rows = part.loadEvents();
+    if (rows.some(event => event.text === c.text)) {
+      chosen = part;
+      assert.deepEqual(rows, [b, c]);
+    }
+  }
+  assert.ok(chosen);
+  assert.deepEqual(chosen.reload([1, 0, 1]), [b, c]);
+  const selected = chosen.reload([1]);
+  assert.equal(0 in selected, false);
+  assert.deepEqual(selected[1], c);
+  for (const bad of [[-1], [2], [1.5], ['0'], null]) assert.throws(() => chosen.reload(bad));
+  fs.writeFileSync(f.files.inbox, initial.replace('岸边', '东岸'));
+  assert.throws(() => chosen.reload([1]));
+  fs.writeFileSync(f.files.inbox, initial);
+  assert.deepEqual(chosen.reload([0]), [b]);
+  fs.writeFileSync(f.files.inbox, initial + '\n{');
+  const broken = [...journal().streams].at(-1);
+  assert.throws(() => broken.loadEvents());
+  assert.throws(() => broken.reload([0]));
 });

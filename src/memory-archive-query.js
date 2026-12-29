@@ -1,11 +1,14 @@
 // 只为检索筛候选。不给文件增加索引或判断副本。一个冻结的原始档案快照对应一套位置表。
 // 热卡、同轮副本和手传判断可能原地改变，每次都重查。可见性按本次实际读到的主权状态分隔。
 import path from 'node:path';
-import { sourceFits } from './autobiography/source.mjs';
+import { cardSourceKey } from './autobiography/source.mjs';
+import { inspectJudgments, judgmentApplies, judgmentPaths } from './memory-judgments.js';
+import { privateMessageId } from './private-receipt.js';
+import { accountScopeOf, accountTagsAgree } from './qq-account-scope.js';
 import { clipText } from './safe-text.js';
-import { canonicalJson, computeTextHash, computeTraceHash, judgmentReference, mapLegacyArchiveRecord, validTextHash } from './memory-trace.js';
+import { canonicalJson, computeTextHash, computeTraceHash, deepJudgmentVersion, deepTraceCode, judgmentReference, mapLegacyArchiveRecord, qqReplyOrderUnknown, validTextHash } from './memory-trace.js';
 import { originalGap } from './memory-archive-proof.js';
-import { archiveSource, memoryReferenceKey, memoryReferenceReader, sourceVisibility, traceIndex } from './memory-source-cache.js';
+import { archiveSource, memoryReferenceKey, memoryReferenceReader, referenceCardSource, sourceVersion, sourceVisibility, traceIndex } from './memory-source-cache.js';
 import { DEFAULT_VISIBILITY_CONTEXT, receiptVersion, referencedBubbles, sameArchiveTurn, visibilityStateCurrent } from './memory-sovereignty.js';
 import { buildPairIndex, candidatePositions } from './memory-query-index.js';
 
@@ -41,26 +44,154 @@ function directory(rows) {
   return book;
 }
 
-// 这里仅给检索和待写入的编号消歧。不能放宽 continuedTurn 在历史判断、离卡中的证据门槛。
-// QQ 先归档问题再收到回答时，已存凭据须原样排在前面，新增各句也要核对账号、编号和内容。
-function continuedCard(current, saved) {
-  const old = saved.messageRefs, refs = current.messageRefs;
-  if (!Array.isArray(old) || !old.length || !Array.isArray(refs) || refs.length <= old.length
-    || !['qq-owner', 'qq-self'].includes(current.source) || current.isSelf !== (current.source === 'qq-self')
-    || !continuedTurn({ ...current, messageRefs: [] }, { ...saved, messageRefs: [] })) return false;
+// 一条气泡可以含多行。只能用逐句摘要恢复边界，不能把两个副本里
+// 一起写错的旧摘要当作原话，也不能只验证新添的最后一句。
+function wholeBubbles(row) {
+  const self = row.source === 'qq-self';
+  if (!self && row.messageRefs[0]?.text_hash !== computeTextHash(row.text)) return false;
+  const content = self ? row.text : row.botReply;
+  if (!content) return !self && row.messageRefs.length === 1 && !row.botReplyAt;
+  if (typeof content !== 'string' || content.length > 1200 || qqReplyOrderUnknown(row)) return false;
+  const parts = referencedBubbles(row, content.split('\n'));
+  return !!parts?.length && parts.every(p => p.text && p.text === p.text.trim()) &&
+    parts.map(p => p.text).join('\n') === content;
+}
+
+// 仅用于核实已经留下的原话。关停之后不会借此恢复拼接资格。
+// 在内存中暂时取出关停前的那份文字。不要改变实际收件状态。
+function beforeClosure(row) {
+  if (row.replyInterrupted !== true || !validTextHash(row.replyClosedOn)) return row;
+  const { replyInterrupted, replyClosedOn, ...prior } = row;
+  return cardSourceKey(prior) === replyClosedOn && cardSourceKey(row) === replyClosedOn ? prior : row;
+}
+
+// 只供核原件。早档已经关停时，后来的每一条答复都要明确引用同一首句；
+// 两端的关停依据均须有效。账号归属、语句摘要、前缀、时序与同轮冲突仍另核。
+function comparablePair(current, saved) {
+  const spoken = beforeClosure(current);
+  if (spoken === current || !saved?.replyInterrupted || current.source !== 'qq-owner' ||
+      current.platform !== 'qq' || !current.private || !/^private:[^\s]+$/.test(current.conversationKey) ||
+      !accountScopeOf(current) || !Array.isArray(current.messageRefs) || !Array.isArray(saved.messageRefs)) return [spoken, saved];
+  const first = privateMessageId(saved.messageRefs[0]?.message_id);
+  const replies = current.messageRefs.slice(saved.messageRefs.length);
+  if (!first || !replies.length || !replies.every(r => r?.reply_to_first === first && /^[a-f0-9]{20}$/.test(r.inbox_key))) {
+    return [spoken, saved];
+  }
+  return [spoken, beforeClosure(saved)];
+}
+
+// 两条同一时间起始、同一会话同一侧的记录，不能只凭相同前缀选定续写对象。
+// 账号只凭双方一致的逐句归属分开。旧资料缺范围、混入另一账号或缺一条依据时仍留作候选。
+function confirmedAccount(row) {
+  row = beforeClosure(row);
+  const scope = accountScopeOf(row);
+  if (!scope || row.qqScope !== scope || row.platform !== 'qq' || row.replyInterrupted || row.mergedFrom?.length ||
+      !['qq-owner', 'qq-self'].includes(row.source) || row.isSelf !== (row.source === 'qq-self') ||
+      !Array.isArray(row.messageRefs) || !row.messageRefs.length || !scopedMessages(row) || !wholeBubbles(row)) return '';
+  return scope;
+}
+
+export function otherTurnCandidate(row, item) {
+  if (!item || item.id === row.id || item.createdAt !== row.createdAt || item.speaker !== row.speaker ||
+      item.source !== row.source || item.conversationKey !== row.conversationKey) return false;
+  const a = accountScopeOf(row), b = accountScopeOf(item);
+  return !a || !b || a === b || !confirmedAccount(row) || !confirmedAccount(item);
+}
+
+function scopedMessages(row) {
+  if (!accountTagsAgree(row, row.qqScope)) return false;
   const seen = new Set();
-  for (const ref of refs) {
-    const msg = ref?.message_id;
-    if (!msg || seen.has(msg) || !validTextHash(ref.text_hash) || (ref.qq_scope ?? '') !== (current.qqScope ?? '')) return false;
+  for (const ref of row.messageRefs) {
+    const msg = privateMessageId(ref?.message_id);
+    if (!msg || seen.has(msg) || ref.truncated || !validTextHash(ref.text_hash) ||
+        (ref.original_text_hash && ref.original_text_hash !== ref.text_hash) ||
+        (ref.qq_scope ?? '') !== (row.qqScope ?? '') || accountScopeOf(ref) !== accountScopeOf(row) ||
+        !accountTagsAgree(ref, row.qqScope ?? '')) return false;
     seen.add(msg);
   }
+  return true;
+}
+
+// 只承认在同一边按原顺序追加的完整 QQ 气泡。原件离卡仍走 evidenceGap。
+function continuedCard(current, saved) {
+  const old = saved.messageRefs, refs = current.messageRefs;
+  if (!Array.isArray(old) || !old.length || !Array.isArray(refs) || refs.length <= old.length ||
+      !['qq-owner', 'qq-self'].includes(current.source) || current.isSelf !== (current.source === 'qq-self') ||
+      current.replyInterrupted || saved.replyInterrupted ||
+      !continuedTurn({ ...current, messageRefs: [] }, { ...saved, messageRefs: [] })) return false;
+  if (!scopedMessages(current)) return false;
   if (canonicalJson(refs.slice(0, old.length)) !== canonicalJson(old)) return false;
-  const field = current.isSelf ? 'text' : 'botReply';
-  const prefix = saved[field] ? saved[field] + '\n' : '';
-  const suffix = current[field].slice(prefix.length);
-  const added = refs.slice(old.length);
-  const parts = added.length === 1 ? [suffix] : suffix.split('\n');
-  return parts.length === added.length && added.every((ref, i) => !ref.truncated && computeTextHash(parts[i]) === ref.text_hash);
+  if (saved.botReply && Date.parse(current.botReplyAt) < Date.parse(saved.botReplyAt)) return false;
+  return wholeBubbles(saved) && wholeBubbles(current);
+}
+
+// 桌宠只会给一条主人来信补一次答复。原生事件没有 QQ 号，也可能没有消息号。
+// 只核两个完整气泡及相同的第一条。答复不成为早档的原话。
+function verifiedPetReply(current, saved) {
+  const refs = current.messageRefs;
+  if (current.source !== 'pet-owner' || current.platform !== 'pet' || current.scope !== 'pet' ||
+      current.conversationKey !== 'pet' || current.isSelf || !current.private || current.replyInterrupted || saved.replyInterrupted ||
+      !current.botReply || saved.botReply || saved.botReplyAt || !Number.isFinite(Date.parse(current.botReplyAt)) ||
+      !(Date.parse(current.botReplyAt) >= Date.parse(current.createdAt)) ||
+      !Array.isArray(refs) || refs.length !== 2 || !Array.isArray(saved.messageRefs) || saved.messageRefs.length !== 1 ||
+      [current, saved, ...refs].some(r => !r || accountScopeOf(r) || r.qqScope || r.qq_scope || r.payload?.qq_scope) ||
+      refs.some((r, i) => r.truncated || r.text_hash !== computeTextHash(i ? current.botReply : current.text) ||
+        (r.original_text_hash && r.original_text_hash !== r.text_hash)) ||
+      (refs[0].message_id && refs[0].message_id === refs[1].message_id) ||
+      canonicalJson(refs[0]) !== canonicalJson(saved.messageRefs[0]) ||
+      !continuedTurn({ ...current, messageRefs: [] }, { ...saved, messageRefs: [] })) return false;
+  const key = cardSourceKey(saved);
+  return !!key && key === cardSourceKey({ ...current, messageRefs: refs.slice(0, 1), botReply: '', botReplyAt: '' });
+}
+
+// 允许跨早档核对判断，不能用它把后半句贴回早档或解除撤回。按号查历史另核
+// 同轮竞争、本人权限、判断链和写入时留下的原件摘要。
+export function verifiedContinuation(current, saved) {
+  [current, saved] = comparablePair(current, saved);
+  if (current.platform === 'pet') return verifiedPetReply(current, saved);
+  const scope = accountScopeOf(current);
+  if (!scope || scope !== current.qqScope || scope !== saved.qqScope || !continuedCard(current, saved)) return false;
+  const before = cardSourceKey(saved);
+  return !!before && before === cardSourceKey({ ...current, text: saved.text, botReply: saved.botReply,
+    botReplyAt: saved.botReplyAt, messageRefs: saved.messageRefs });
+}
+
+// 第一次认领可能恰在早档与最新答复之间。只从已逐句核过的完整串取前缀，
+// 用当时写下的整张原件摘要复核。编号数量和答复时点本身都不是依据。
+export function anchoredContinuation(current, saved, timeline) {
+  [current, saved] = comparablePair(current, saved);
+  const marks = new Set(timeline.map(j => j.reviewed_source ?? j.recorded_source).filter(Boolean));
+  if (!marks.size || marks.has(cardSourceKey(saved)) || marks.has(cardSourceKey(current))) return true;
+  if (current.messageRefs.length <= saved.messageRefs.length + 1) return false;
+  const self = current.source === 'qq-self';
+  const parts = referencedBubbles(current, (self ? current.text : current.botReply).split('\n'));
+  if (!parts) return false;
+  const matches = (count, replyAt, exact) => {
+    if (count <= saved.messageRefs.length || count >= current.messageRefs.length) return false;
+    const text = parts.slice(0, count - (self ? 0 : 1)).map(p => p.text).join('\n');
+    const candidate = { ...current, messageRefs: current.messageRefs.slice(0, count),
+      ...(self ? { text } : { botReply: text, botReplyAt: replyAt }) };
+    const digest = cardSourceKey(candidate);
+    return (exact ? exact === digest : marks.has(digest)) && verifiedContinuation(current, candidate)
+      && verifiedContinuation(candidate, saved);
+  };
+  if (self) {
+    // 旧自述不会丢失生成原件摘要所需的时点。只做有界的前缀核对。
+    for (let n = saved.messageRefs.length + 1; n < current.messageRefs.length; n++) {
+      if (matches(n)) return true;
+    }
+  } else {
+    // 附文更新时会覆盖上一条的 botReplyAt。不能用判断时间、最新时间或猜测补它。
+    const checked = new Set();
+    for (const entry of timeline) {
+      const key = entry.reviewed_source ?? entry.recorded_source;
+      if (!entry.source_span || checked.has(key)) continue;
+      if (checked.size >= 1200) return false;
+      checked.add(key);
+      if (matches(entry.source_span.count, entry.source_span.reply_at, key)) return true;
+    }
+  }
+  return false;
 }
 
 // 必须在可见性、关键词和按长度去重之前核号。只返回本轮不可单独引用的编号。
@@ -89,7 +220,14 @@ export function ambiguousMemoryIds(hot, rows) {
     const gap = originalGap(current, saved);
     if (!gap) continue;
     // 较短的热卡仍能按独有尾句找回长档。只认逐字前缀，另核来源、附文和逐句依据。
-    if (gap === 'content' && (continuedTurn(current, saved) || continuedCard(current, saved)
+    const [spoken, earlier] = gap === 'content' ? comparablePair(current, saved) : [current, saved];
+    if (gap === 'content' && (continuedCard(spoken, earlier) ||
+        (spoken.platform === 'pet' && verifiedPetReply(spoken, saved)))) {
+      const rival = item => otherTurnCandidate(current, item);
+      if (hot.some(rival) || positionsFor(book.turns, current.createdAt).some(i => rival(book.rows[i]))) blocked.add(id);
+      continue;
+    }
+    if (gap === 'content' && (continuedTurn(current, saved)
       || (typeof current.text === 'string' && current.text.trim() && typeof saved.text === 'string'
         && saved.text.length > current.text.length && saved.text.startsWith(current.text)
         && !originalGap({ ...current, text: saved.text }, saved)))) continue;
@@ -138,7 +276,7 @@ function population(book, { gate, context, full, journal, history, owner, isPriv
     if (row.privacyDomain === 'private_self' && context.origin !== 'her_explicit_unseal') continue;
     if (!full) {
       const latest = history?.get(row.id)?.at(-1);
-      if (latest?.keep !== true || !isPrivate(row, owner) || !sourceFits(row, latest)) continue;
+      if (latest?.keep !== true || !isPrivate(row, owner) || !judgmentApplies(row, latest)) continue;
     }
     if (!selection.has(i)) continue;
     mask[i] = 1;
@@ -159,7 +297,7 @@ function narrow(book, terms, bodyOf, journal, reason) {
   if (book.why?.journal !== journal) {
     const textAt = (i) => {
       const row = book.rows[i], latest = journal.history.get(row.id)?.at(-1);
-      return latest?.why && sourceFits(row, latest) ? latest.why : '';
+      return latest?.why && judgmentApplies(row, latest) ? latest.why : '';
     };
     book.why = { journal, index: buildPairIndex(book.rows.length, textAt, { maxEntries: 2 * 1024 * 1024 }) };
   }
@@ -240,6 +378,33 @@ export function continuedTurn(current, first) {
     ...(moreReply ? { botReplyAt: current.botReplyAt } : {}) });
 }
 
+// 有的判断在第一次封存前就已写下。原迹里的逐句编号给出唯一切点，
+// 判断日志另留整张卡的摘要。二者都对上才接受该候选，不用摘录猜原文。
+export function matchesReflectedSource(current, saved, chosen, ref, other) {
+  const key = chosen.reviewed_source ?? chosen.recorded_source;
+  const matches = item => !!key && !!item && key === cardSourceKey(item) &&
+    canonicalJson(judgmentReference(item.id, item)) === canonicalJson(ref);
+  if (matches(current) || matches(saved)) return true;
+  [current, saved] = comparablePair(current, saved);
+  if (other || current.replyInterrupted || current.mergedFrom?.length) return false;
+  const count = ref.messageRefs?.length, self = current.source === 'qq-self';
+  if (current.platform === 'pet') {
+    if (count !== 1 || !Array.isArray(current.messageRefs)) return false;
+    const first = { ...current, messageRefs: current.messageRefs.slice(0, 1), botReply: '', botReplyAt: '' };
+    return matches(first) && verifiedPetReply(current, first);
+  }
+  if (!count || count >= current.messageRefs?.length || !confirmedAccount(current)) return false;
+  if (!self && count > 1 && chosen.source_span?.count !== count) return false;
+  const parts = referencedBubbles(current, (self ? current.text : current.botReply).split('\n'));
+  if (!parts) return false;
+  const text = parts.slice(0, count - (self ? 0 : 1)).map(p => p.text).join('\n');
+  const earlier = { ...current, messageRefs: current.messageRefs.slice(0, count),
+    ...(self ? { text } : { botReply: text, botReplyAt: count > 1 ? chosen.source_span.reply_at : '' }) };
+  if (!matches(earlier) || !verifiedContinuation(current, earlier)) return false;
+  if (!saved || saved === current || !originalGap(current, saved)) return true;
+  return count > saved.messageRefs.length ? verifiedContinuation(earlier, saved) : verifiedContinuation(saved, earlier);
+}
+
 // 深思里的摘录是归一空白、最多 30 字的片段。只按写者的规则和完整卡片核边界。
 // 旧记录没绑定署名，须查看热卡和早档两处。只在一处找到了同样的话，仍不给署名。
 function reflectionSource(record, ref, hot, saved) {
@@ -267,10 +432,95 @@ function reflectionSource(record, ref, hot, saved) {
   return { role: card_role, bound, end: prefix.length, shortened: quote !== row.text };
 }
 
+function offerSources(dir) {
+  const card = referenceCardSource(dir);
+  const archive = archiveSource(path.join(dir, 'memory-card-full.jsonl'));
+  if (!card || archive?.incomplete) return;
+  return {
+    card, archive,
+    current: () => sourceVersion(path.join(dir, 'memory-card.json'), { digest: true }) === card.stamp &&
+      archiveSource(path.join(dir, 'memory-card-full.jsonl')) === archive,
+  };
+}
+
+// 私下回看时才需要这一页。判断正文只从同一版日志读取一次，
+// 只取有深思指向的编号。缓存候选，不缓存任何读权或一次放行结论。
+const hintJournals = new WeakMap();
+function hintSeries(dir, index) {
+  const file = judgmentPaths(dir).file;
+  const key = sourceVersion(file, { digest: true });
+  if (!key) return;
+  const prior = hintJournals.get(index);
+  if (prior?.key === key) return prior;
+  const wanted = new Set();
+  for (const trace of index.values()) {
+    const p = trace?.provenance;
+    if (p?.judgment_version && p.judgment_source?.id) wanted.add(p.judgment_source.id);
+  }
+  const byId = new Map();
+  const checked = inspectJudgments(dir, {
+    verifyRows: [], expectedContent: key,
+    visitRecorded(entry) {
+      if (!wanted.has(entry.id)) return;
+      if (!byId.has(entry.id)) byId.set(entry.id, []);
+      byId.get(entry.id).push(entry);
+    },
+  });
+  if (checked.unreadable || checked.malformed || sourceVersion(file, { digest: true }) !== key) return;
+  for (const id of checked.unverified) byId.delete(id);
+  const found = { key, file, byId };
+  hintJournals.set(index, found);
+  return found;
+}
+
+export function reflectedPosition(original, current, saved, other, timeline) {
+  const { judgment_source: ref, judgment_version: stamp } = original.provenance;
+  let position = 0;
+  for (const [i, entry] of timeline.entries()) {
+    if (!entry.view_id || deepJudgmentVersion(entry, ref, original.payload.text) !== stamp) continue;
+    if (position || !matchesReflectedSource(current, saved, entry, ref, other)) return 0;
+    position = i + 1;
+  }
+  return position;
+}
+
+// 提示和兑现用同一份原件、同一版次判据。仍需在真正取用时重核。
+// 有些读者只需要署名，不为它们打开判断日志。
+function canOffer(dir, file, record, gate, hot, saved, sources) {
+  const row = hot ?? saved;
+  if (!sources?.card || !row || typeof row.text !== 'string' || !row.text.trim()) return false;
+  const traces = traceIndex(file);
+  if (traces.get(record.trace_id) !== record) return false;
+  const source = hintSeries(dir, traces);
+  const timeline = source?.byId.get(row.id);
+  if (!timeline) return false;
+  let other = false;
+  const allowed = item => {
+    if (otherTurnCandidate(row, item)) other = true;
+    return (item?.id !== row.id && !sameArchiveTurn(row, item)) || gate.isVisible(item, DEFAULT_VISIBILITY_CONTEXT);
+  };
+  const here = sources.card.rows.filter(item => item?.id === row.id);
+  if (here.length !== (hot ? 1 : 0) || (hot && originalGap(hot, here[0])) ||
+      !sources.card.rows.every(allowed)) return false;
+  if (saved && !sources.archive) return false;
+  if (sources.archive) {
+    const book = directory(sources.archive.rows);
+    const where = positionsFor(book.ids, row.id);
+    if (where.length !== (saved ? 1 : 0) || (saved && originalGap(saved, book.rows[where[0]]))) return false;
+    for (const n of positionsFor(book.turns, row.createdAt)) if (!allowed(book.rows[n])) return false;
+  }
+  const gap = hot && saved && originalGap(hot, saved);
+  if (gap && (other || gap !== 'content' || (!continuedTurn(hot, saved) &&
+      !(verifiedContinuation(hot, saved) && anchoredContinuation(hot, saved, timeline))))) return false;
+  return reflectedPosition(record, row, saved, other, timeline) > 0 &&
+    traceIndex(file) === traces && sources.current() &&
+    sourceVersion(source.file, { digest: true }) === source.key;
+}
+
 // 仅在已经能看的内省里给摘录加来源提示。识别失败不会从姓名、引号或“我”字猜。
-// 可复用的是这轮的查表器。结果仅有切分位置和署名类别，不回传卡号、校验值或原卡全文。
+// 可复用的是这轮的查表器。主动看私密原迹时可附本册的回看码，不回传卡号、原件摘要或原卡全文。
 export function reflectionReader(file, gate, context) {
-  let lookup;
+  let lookup, sources;
   return record => {
     if (record?.provenance?.source_type !== 'first_hand_internal' ||
         record.payload?.kind !== 'memory_judge.deep_reflection') return {};
@@ -290,7 +540,16 @@ export function reflectionReader(file, gate, context) {
       const hot = lookup(ref.id, { view: 'card' })?.legacy_raw;
       const saved = lookup(ref.id, { view: 'archive' })?.legacy_raw;
       const reflection = reflectionSource(record, ref, hot, saved);
-      return reflection && visibilityStateCurrent(gate.state, dir) ? { reflection } : uncertain;
+      if (!visibilityStateCurrent(gate.state, dir)) return uncertain;
+      const result = reflection ? { reflection } : uncertain;
+      if (context?.channel === 'internal' && context.origin === 'her_explicit_unseal' &&
+          (hot || saved) && [hot, saved].every(row => !row || gate.isVisible(row, DEFAULT_VISIBILITY_CONTEXT)) &&
+          gate.isVisible(original, { channel: 'internal', origin: 'system' })) {
+        const code = deepTraceCode(dir, original);
+        if (code && canOffer(dir, file, original, gate, hot, saved, sources ??= offerSources(dir)) &&
+            visibilityStateCurrent(gate.state, dir)) return { ...result, reflection_code: code };
+      }
+      return result;
     } catch { return uncertain; }
   };
 }

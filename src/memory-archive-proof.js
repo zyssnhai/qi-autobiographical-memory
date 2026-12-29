@@ -72,15 +72,16 @@ function openIndex(file) {
 }
 
 /** 只回读指定编号核对旧版拼接。调用方负责权限，结束前必须验水位，异常时放弃整批结果。 */
-export function inspectArchiveRows(file, candidates, visit) {
+export function inspectArchiveRows(file, candidates, visit, { onlyCandidateDuplicates = false } = {}) {
   const index = openIndex(file);
-  if (index.malformed || index.duplicateIds) throw new Error('全量档案有坏行或重号');
+  if (index.malformed || (index.duplicateIds && !onlyCandidateDuplicates)) throw new Error('全量档案有坏行或重号');
   const fd = fs.openSync(file, 'r');
   const block = Buffer.allocUnsafe(8192);
   try {
     for (const row of candidates) {
       const offset = index.offsets.get(row.id);
       if (offset === undefined) continue;
+      if (offset === DUPLICATE) throw new Error('全量档案中待核编号重复');
       const entry = lines(fd, index.size, offset, block).next().value;
       const prior = entry && parse(entry);
       if (prior?.id !== row.id) throw new Error('全量档案行不匹配');
@@ -140,6 +141,9 @@ export function originalGap(hot, saved) {
 export function evidenceGap(hot, saved, latest = null) {
   const source = originalGap(hot, saved);
   if (source) return source;
+  // 有的档案写在插话之前。不能让仍然开放的早档替代唯一记得关停的原件。
+  if (hot.replyInterrupted === true && (saved.replyInterrupted !== true ||
+      (hot.replyClosedOn && hot.replyClosedOn !== saved.replyClosedOn))) return 'replyBoundary';
   if (['title', 'detail'].some(k => (hot[k] ?? '') !== (saved[k] ?? ''))
     || !isDeepStrictEqual(hot.tags ?? [], saved.tags ?? [])) return 'metadata';
   const view = judgment(latest ? judgmentFields(latest) : saved);

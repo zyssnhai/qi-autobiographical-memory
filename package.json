@@ -1,6 +1,6 @@
 {
   "name": "qi-autobiographical-memory",
-  "version": "0.43.0-rc.1",
+  "version": "0.44.0",
   "private": true,
   "description": "Time-aware autobiographical memory with source checks and revision history",
   "type": "module",
@@ -9,9 +9,10 @@
   },
   "exports": "./src/autobiography/index.mjs",
   "scripts": {
-    "test": "node --test src/autobiography/*.test.mjs && node --test --test-concurrency=1 scripts/test-autobiography-contrast.mjs scripts/test-memory-inbox-evidence.mjs scripts/test-soul-notes.mjs && node seven-nights-43/check.mjs",
+    "test": "node --test src/autobiography/*.test.mjs && node --test --test-concurrency=1 scripts/test-autobiography-contrast.mjs scripts/test-memory-inbox-evidence.mjs scripts/test-soul-notes.mjs && node seven-nights-43/check.mjs && node examples/tide-mark.mjs",
     "verify": "node darkroom-verification-43/verify-all.mjs",
-    "example": "node examples/last-song.mjs"
+    "example": "node examples/last-song.mjs",
+    "example:tide": "node examples/tide-mark.mjs"
   },
   "dependencies": {
     "js-yaml": "4.3.2"

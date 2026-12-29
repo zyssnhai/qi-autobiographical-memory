@@ -26,9 +26,10 @@ import fs from 'node:fs';
 import { commonCues, reminderWord } from './autobiography/reconsider.mjs';
 import { instant } from './autobiography/ledger.mjs';
 import { bookmarkTrail } from './autobiography/bookmarks.mjs';
+import { coverBelief, uncoverBelief, selectableBelief, projectBeliefBasis } from './autobiography/belief-basis.mjs';
 import path from 'node:path';
-import { appendMemoryLine, computeTextHash, readVersionedFile, sourceVersion } from './memory-trace.js';
-import { createVisibilityGate, loadSovereigntyForMemoryDir, sovereigntyVersion,
+import { appendMemoryLine, characterLineageStamp, characterSourceStamp, computeTextHash, readVersionedFile, sourceVersion } from './memory-trace.js';
+import { checkShelvedBelief, readJsonlWithWarnings, sovereigntyPathsFor, createVisibilityGate, noteQuoteFilter, loadSovereigntyForMemoryDir, sovereigntyVersion,
   visibilityFingerprint, visibilityStateCurrent } from './memory-sovereignty.js';
 
 // 两类条目共用 relationship.jsonl。把恢复包与正常读取都需要的格式留在冷恢复也能读取的本子里。
@@ -100,17 +101,33 @@ export function noteReference(entry) {
   };
 }
 
-function noteAccess(characterDir) {
+function noteAccess(characterDir, returning) {
   const dir = path.join(characterDir, 'memory');
   const revision = () => sovereigntyVersion(dir);
   const stamp = revision();
+  const generation = characterSourceStamp(characterDir);
   const state = loadSovereigntyForMemoryDir(dir);
   if (state.warnings.length || stamp.includes('unreadable')) throw Error('本子可见范围无法核对');
   const gate = createVisibilityGate(state);
   const context = { channel: 'internal', origin: 'system' };
-  const visible = (entry, original = entry) => gate.isVisible({ ...original, noteSource: noteReference(entry) }, context);
-  return { visible, stamp: [stamp, visibilityFingerprint(state)],
-    fresh: () => stamp === revision() && visibilityStateCurrent(state, dir) };
+  const self = returning && checkShelvedBelief(dir, returning.id, returning.eventId);
+  if (returning) checkNotes(self && revision() === stamp && visibilityStateCurrent(state, dir));
+  const visible = (entry, original = entry) => {
+    const row = { ...original, noteSource: noteReference(entry) };
+    return self && entry.id === returning.id ? self.visible(row) : gate.isVisible(row, context);
+  };
+  const quotes = noteQuoteFilter(state);
+  // 只用于读已有手记。待核词从本次要核的字段中剥离，仍核整条编号和其余各栏。
+  // 写入继续逐字检查每个新字段，不能拿已过滤的版本替新词作证。
+  function readable(entry, original) {
+    if (!quotes || !entry.cue) return visible(entry, original);
+    const cue = entry.cue.filter(word => !quotes.recalledCue(word));
+    return visible(cue.length === entry.cue.length ? entry : { ...entry, cue }, original);
+  }
+  return { visible, readable, held: quotes?.held,
+    stamp: [stamp, visibilityFingerprint(state), ...(generation ? [generation] : [])],
+    fresh: () => (!self || self.fresh()) && stamp === revision() && visibilityStateCurrent(state, dir) &&
+      generation === characterSourceStamp(characterDir) };
 }
 
 // 原列中的一版被恢复屏障拦下，只占原位置。旧读者也按非现行处理。
@@ -150,6 +167,7 @@ function sameQuestion(prior, entry) {
 // 日常读取和恢复共用同一个版本核对过程。先验完整原行，再按当下的权限遮掉不可看的版次。
 function parseNotes(raw, section, { visible = () => true, visit, editions } = {}) {
   const items = new Map();
+  const ordered = [];
   const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/);
   for (let pos = 0; pos < lines.length; pos++) {
     if (!lines[pos].trim()) continue;
@@ -179,7 +197,14 @@ function parseNotes(raw, section, { visible = () => true, visit, editions } = {}
       checkNotes(/^sha256:[0-9a-f]{64}$/.test(hash) &&
         JSON.stringify(row) === JSON.stringify(gapRecord(section, link, row.fragment)));
     }
-    const original = gap ? row.fragment : row;
+    const original = gap ? row.fragment :
+      section === 'beliefs' ? uncoverBelief(data, link, item, items) : row;
+    if (section === 'beliefs') {
+      (item.editionHashes ??= []).push(sealed ? hash : null);
+      if (!gap) item.hasOriginal = true;
+      if (gap && original) checkNotes(!item.sources && !original.basis_v1 && !original.basis);
+      if (item.sources && !gap) ordered.push({ id, version });
+    }
     let entry = null;
     if (original) {
       entry = normalizeEntry(section, original);
@@ -187,53 +212,142 @@ function parseNotes(raw, section, { visible = () => true, visit, editions } = {}
       if (gap) entry.incomplete = true;
       // 早期版本即使有整行校验，也未区分“又填了一遍”和“系统照抄”。
       // 只比较当前可见的相邻版本。上一版有缺口时，不用被遮住的正文替她判断。
-      if (version > 1 && section === 'beliefs') {
+      if (version > 1) {
         const uncertain = (field, origin) => entry[field] && !entry[origin] &&
-          !(numbered && !gap && row[field + '_supplied'] === true) &&
+          !(numbered && !gap && original[field + '_supplied'] === true) &&
           (!prior || prior.incomplete || (entry[field] === prior[field] &&
-            (entry.text !== prior.text || entry.status !== prior.status || prior[origin])));
+            (section !== 'beliefs' || entry.text !== prior.text || entry.status !== prior.status || prior[origin])));
         if (uncertain('why', 'why_origin')) entry.why_origin = 'legacy';
         if (uncertain('reconsider_if', 'reconsider_if_origin')) entry.reconsider_if_origin = 'legacy';
-      } else if (!sealed && entry.why && version > 1 && (!prior || prior.incomplete ||
-          (entry.why === prior.why && (entry.text !== prior.text || prior.why_origin === 'legacy')))) {
-        entry.why_origin = 'legacy';
       }
       entry.version = version;
-      if (section === 'beliefs' && numbered && !gap && confirmsQuestion(entry, row, prior)) entry.question = true;
+      if (section === 'beliefs' && numbered && !gap && confirmsQuestion(entry, original, prior)) entry.question = true;
     }
-    if (editions && entry && !gap && (validIso(row.updatedAt) ||
-        (!Object.hasOwn(row, 'updatedAt') && version === 1 && validIso(row.createdAt)))) {
-      editions.set(entry, { pos, hash, sealed, createdAt: row.createdAt, marks: numbered ? row.reading_marks_v1 : undefined });
+    if (editions && entry && !gap && (validIso(original.updatedAt) ||
+        (!Object.hasOwn(original, 'updatedAt') && version === 1 && validIso(original.createdAt)))) {
+      editions.set(entry, { pos, hash, sealed, createdAt: original.createdAt, marks: numbered ? original.reading_marks_v1 : undefined });
     }
-    if (visit) visit({ pos, entry, link });
+    if (visit) visit({ pos, entry, link, sources: item.sources });
     item.versions.push(entry && visible(entry, original) ? entry : null);
     item.last = hash;
     item.sealed = sealed;
   }
   const current = [...items.values()].map(x => x.versions.at(-1)).filter(e => e && !e.incomplete);
-  return { items, current, lines };
+  return { items, current, lines, ordered };
 }
 
-function readBook(characterDir, section, strictDates = false, marks = false) {
+// 阅读码只跟这一份打开的文件走。它不进入原册或持久书签，换机重列仍能找回原版。
+// 文件标识仅用来发现替换，绝不代替正文、版本链或当下读权的核对。
+function bookInstance(file) {
+  const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  checkNotes(!info || info.isFile());
+  return info ? [info.dev, info.ino, info.birthtimeNs].join('/') : '';
+}
+
+// 原行、版次与摘要保持原样。既有读权核完后，才把有争议的版本投影成一张只供
+// 本人查看的状态条。不退回前一版，也不拿剩下的几个字当独立证据。只命中触发词
+// 时另一个触发词和时间仍可以单独工作。
+function projectNoteQuotes(items, held) {
+  const listed = [];
+  for (const item of items.values()) {
+    const versions = item.versions;
+    for (let i = 0; i < versions.length; i++) {
+      const row = versions[i];
+      if (!row) continue;
+      if (TEXT_FIELDS.some(k => k !== 'cue' && held(row[k]))) {
+        // 已被恢复工具永久剥离过字段的一版仍是缺口，不能借阅读保护取得续写权。
+        if (row.incomplete) { versions[i] = null; continue; }
+        const { id, section, status, version, createdAt, updatedAt } = row;
+        versions[i] = { id, section, status, version, createdAt, updatedAt,
+          incomplete: true, quote_held: true, text: '本版有整句引用待核，暂停展示。' };
+      } else if (row.cue?.some(word => held(word, 'cue'))) {
+        row.cue = row.cue.filter(word => !held(word, 'cue'));
+        if (!row.cue.length) { delete row.cue; delete row.question; }
+        row.cue_held = true;
+      }
+    }
+    const last = versions.at(-1);
+    if (last && (!last.incomplete || last.quote_held)) listed.push(last);
+  }
+  return listed;
+}
+
+function readBook(characterDir, section, strictDates = false, marks = false, returning = null, visit) {
   const file = soulNotesPaths(characterDir)[section];
   try {
-    const info = fs.lstatSync(file, { throwIfNoEntry: false });
-    checkNotes(!info || info.isFile());
+    const instance = bookInstance(file);
     const stamp = sourceVersion(file, { digest: true });
     const raw = stamp ? new TextDecoder('utf-8', { fatal: true }).decode(readVersionedFile(file, stamp)) : '';
-    const access = noteAccess(characterDir);
+    const gate = noteAccess(characterDir, returning);
+    const access = { visible: gate.visible, held: gate.held, stamp: [gate.stamp, instance],
+      fresh: () => instance === bookInstance(file) && gate.fresh() };
     const editions = marks ? new WeakMap() : null;
-    const { items, current } = parseNotes(raw, section, strictDates ? {
+    const { items, current, ordered } = parseNotes(raw, section, strictDates ? {
       editions,
-      visible: (e, row) => access.visible(e, row) && (validIso(row.updatedAt)
+      visible: (e, row) => gate.readable(e, row) && (validIso(row.updatedAt)
         ? (!validIso(row.createdAt) || Date.parse(row.createdAt) <= Date.parse(row.updatedAt))
         : (!Object.hasOwn(row, 'updatedAt') && e.version === 1 && validIso(row.createdAt))),
-    } : { visible: access.visible, editions });
+    } : { visible: gate.readable, editions, visit });
     checkNotes(sourceVersion(file, { digest: true }) === stamp && access.fresh());
-    return { ok: true, file, stamp, items, current, access, editions };
+    let listed = gate.held ? projectNoteQuotes(items, gate.held) : current;
+    if (ordered.length) {
+      projectBeliefBasis(items, ordered);
+      listed = [...items.values()].map(v => v.versions.at(-1)).filter(e => e && (!e.incomplete || e.quote_held));
+    }
+    return { ok: true, file, stamp, items, listed, current: listed === current ? current : listed.filter(row => !row.incomplete),
+      access, editions };
   } catch {
     return { ok: false, error: '无法核对本子或当前可见范围。先保留原文件并检查，不把早版当现行，也不继续追加。' };
   }
+}
+
+// 本人收放只需要版本、整条来历和这一页的当前状态。隐藏的其他页不返回正文。
+// 位置只供本次核对；真正写入主权账本的标记不含路径、文字或重想词。
+export function beliefShelfBook(characterDir, id = '', eventId = '') {
+  const paths = soulNotesPaths(characterDir);
+  const owner = path.resolve(characterDir);
+  const identity = () => [viewIdentity(owner, true), viewIdentity(path.join(owner, 'memory'), true),
+    viewIdentity(paths.dir, true), ...SOUL_SECTIONS.map(k => viewIdentity(paths[k]))];
+  const before = identity();
+  const again = eventId ? { id, eventId } : null;
+  // 没有出生标记的旧册只能在同一登记、同一目录里找回，不能据此认领别机的一册。
+  const ownerKey = () => characterLineageStamp(owner) || ['local', characterSourceStamp(owner), viewIdentity(owner, true)];
+  const lineage = ownerKey();
+  const generation = JSON.stringify(lineage);
+  const revisions = new Map();
+  const visit = ({ link }) => {
+    if (!link.sealed || !/^bel_[a-f0-9]{12}$/.test(link.id)) return;
+    const mark = crypto.createHash('sha256').update(JSON.stringify(
+      ['belief-shelf-1', generation, link.id, link.version, link.hash])).digest('hex');
+    if (!revisions.has(link.id)) revisions.set(link.id, new Map());
+    revisions.get(link.id).set(mark, link.version);
+  };
+  const slots = SOUL_SECTIONS.map(section => readBook(characterDir, section, false, false,
+    section === 'beliefs' ? again : null, section === 'beliefs' ? visit : undefined));
+  const fresh = () => slots.every(b => b.ok && b.access.fresh() && sourceVersion(b.file, { digest: true }) === b.stamp)
+    && identity().every((v, i) => v === before[i]) && JSON.stringify(ownerKey()) === generation;
+  checkNotes(fresh());
+  const book = slots[SOUL_SECTIONS.indexOf('beliefs')];
+  const entries = new Map();
+  let current;
+  for (const [key, item] of book.items) {
+    if (!/^bel_[a-f0-9]{12}$/.test(key) || !item.sealed ||
+        slots.some(other => other !== book && other.items.has(key))) continue;
+    const version = item.versions.length;
+    const prior = revisions.get(key);
+    const badge = [...prior.keys()].at(-1);
+    checkNotes(prior.get(badge) === version);
+    entries.set(key, { version, badge, prior });
+    if (key !== id) continue;
+    // 同一号可从另一份已验较长的原册接回。旧标记只认原位置，放回仍须核对当前末版。
+    if (eventId) checkNotes(prior.has(eventId.split('_')[2]));
+    const tail = item.versions.at(-1);
+    if (tail && !tail.incomplete && !tail.quote_held && !tail.cue_held) current = tail;
+  }
+  checkNotes(fresh());
+  const stamp = crypto.createHash('sha256').update(JSON.stringify([owner, before, slots.map(b => b.stamp),
+    book.access.stamp])).digest('hex');
+  return { entries, current, stamp, fresh, portable: typeof lineage === 'string' };
 }
 
 /** 切换前验证原件。恢复流程不能仅凭清单一致就接受损坏的本子。 */
@@ -242,22 +356,38 @@ export function verifyNoteHistory(text, section) {
   parseNotes(text, section);
 }
 
+// 整包切换要看合并后的原册，空角色和没有依据的旧数据仍能独立救回。
+// 只向恢复决策返回需要的读法，不返回角色、编号或判断内容。
+export function needsBeliefBasisReader(file) {
+  const stamp = sourceVersion(file, { digest: true });
+  if (!stamp) return false;
+  const raw = new TextDecoder('utf-8', { fatal: true }).decode(readVersionedFile(file, stamp));
+  const { ordered } = parseNotes(raw, 'beliefs');
+  checkNotes(stamp === sourceVersion(file, { digest: true }));
+  return ordered.length > 0;
+}
+
 // 只供带真删屏障的恢复过程。只剥离精确命中的字段，不拿某个词的出现推断同意删除整本。
 export function filterNoteVersions(text, section, blocked) {
   checkNotes(SOUL_SECTIONS.includes(section));
   const changed = new Map();
+  const unavailable = new Set();
   let removed = 0, pruned = 0;
-  const { lines } = parseNotes(text, section, { visit({ pos, entry, link }) {
+  const { lines } = parseNotes(text, section, { visit({ pos, entry, link, sources }) {
     if (blocked({ id: link.id })) {
+      unavailable.add(link.hash);
       changed.set(pos, null);
       removed++;
       return;
     }
-    if (!entry) return;
+    if (!entry) { unavailable.add(link.hash); return; }
     const lost = TEXT_FIELDS.filter(k => parts(entry, k).some(value => blocked({ text: value })));
-    if (!lost.length) return;
+    // A removed source or an inseparable fragment cannot be left behind in
+    // a dependent row. Keep only a gap for the original chain position.
+    if (!lost.length && !sources?.some(ref => unavailable.has(ref.hash))) return;
+    unavailable.add(link.hash);
     let fragment;
-    if (lost.includes('text')) {
+    if (sources || lost.includes('text')) {
       removed++;
     } else {
       // 只剩一部分的版本可按原号回看。自动使用和继续编辑都不能假设它仍然完整。
@@ -281,7 +411,7 @@ function noteDigest(value) {
 }
 
 // 写权限在原宿主。先把原件写稳、逐字节回查，再单独更新派生的 Markdown 视图。
-function saveEntry(characterDir, book, entry, now, supplied) {
+function saveEntry(characterDir, book, entry, now, supplied, sources) {
   const { id, section } = entry;
   const item = book.items.get(id);
   const version = (item?.versions.length ?? 0) + 1;
@@ -292,7 +422,8 @@ function saveEntry(characterDir, book, entry, now, supplied) {
     data.status = 'retired';
     data.pending_review = true;
   }
-  const record = { ...data, note_hash: noteDigest(data) };
+  const sealed = coverBelief(data, sources);
+  const record = { ...sealed, note_hash: noteDigest(sealed) };
   try {
     fs.mkdirSync(path.dirname(book.file), { recursive: true });
     if (!book.access.visible({ ...entry, version })) {
@@ -310,20 +441,19 @@ function saveEntry(characterDir, book, entry, now, supplied) {
     return { ok: false, uncertain: true, error: '原行已写入，完整回读未确认。先检查文件，不要重写。' };
   }
   let viewPending = false;
-  try { writeSectionView(characterDir, section, saved.current, now); }
+  try { planNoteView(characterDir, section, saved, now, book.current)(); }
   catch { viewPending = true; }
-  return { ok: true, entry: saved.items.get(id).versions.at(-1), counts: sectionCounts(saved.current, section),
+  return { ok: true, entry: saved.items.get(id).versions.at(-1), counts: sectionCounts(saved.listed, section),
     ...(viewPending && { viewPending }), ...(process.permission && { syncPending: true }) };
 }
 
-function writeTextAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+function writeTextAtomic(file, text, install) {
   const tmp = file + '.' + crypto.randomBytes(12).toString('hex') + '.tmp';
   const fd = fs.openSync(tmp, 'wx', 0o600);
   try {
     try { fs.writeFileSync(fd, text, 'utf8'); }
     finally { fs.closeSync(fd); }
-    fs.renameSync(tmp, file);
+    install(tmp);
   } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
 }
 
@@ -429,27 +559,35 @@ export function reminderExpired(entry, now = Date.now()) {
 
 // 只查一个原词。用同一编号追到今天，不用相同措辞把两份独立判断合并。
 // 末版残缺时整条不选。中间有缺口时，不越过缺口串起一次看似连续的改变。
-export function matchBeliefs(characterDir, topic) {
+export function matchBeliefs(characterDir, topic, { includeQuestions = false } = {}) {
   if (typeof topic !== 'string' || !topic.trim()) return null;
   const book = readBook(characterDir, 'beliefs');
   if (!book.ok) return null;
-  const matches = [];
+  const matches = [], questions = [];
   const fields = ['text', 'why', 'change_reason', 'reconsider_if'];
   for (const { versions } of book.items.values()) {
     const current = versions.at(-1);
     const found = [];
+    let question;
     for (let i = versions.length - 1; i >= 0 && found.length < 2; i--) {
       const entry = versions[i];
       if (!entry || entry.incomplete) break;
       const field = fields.find(k => entry[k]?.includes(topic));
       if (field) found.push({ entry, field });
+      else if (includeQuestions && !question && entry.question && entry.cue.includes(topic)) question = entry;
       if (found.length && found[0].entry !== current) break;
     }
-    if (!found.length) continue;
+    // Retain the ordinary hit and its ordering. Only an exact, confirmed
+    // reminder can add a separate lead, never across a gap or as evidence.
+    if (!found.length) {
+      if (question && versions.every(e => e && !e.incomplete)) questions.push(question === current
+        ? { current, field: 'cue' } : { current, field: null, earlier: { entry: question, field: 'cue' } });
+      continue;
+    }
     const latest = found[0].entry === current;
     matches.push({ current, field: latest ? found[0].field : null, earlier: latest ? found[1] : found[0] });
   }
-  return { matches: matches.reverse(),
+  return { matches: matches.reverse().concat(questions.reverse()),
     current: () => book.access.fresh() && sourceVersion(book.file, { digest: true }) === book.stamp };
 }
 
@@ -586,6 +724,18 @@ function bookmarkIndex(book, now) {
       return { entry: target, bookmarks: { code: token(key), selected,
         openedFrom: { page: base.selected, direction, steps } } };
     },
+    basis(codes) {
+      const sources = [];
+      for (const code of codes) {
+        const record = tickets.get(code);
+        const page = pages.get(record?.id);
+        if (!page?.current || !page.sealed || record.recordedAt >= until) return;
+        const entry = book.items.get(page.id)?.versions.at(-1);
+        if (!selectableBelief(entry) || !/^bel_[a-f0-9]{12}$/.test(entry.id)) return;
+        sources.push({ id: entry.id, version: entry.version, hash: book.editions.get(entry).hash });
+      }
+      return sources;
+    },
     select(codes, existing) {
       if (existing && !keys.has(existing)) return;
       const selected = codes.map(code => tickets.get(code));
@@ -631,12 +781,77 @@ export function formatBookmarks(marks) {
   return lines.join('\n');
 }
 
+const NOTE_STATUS_TEXT = Object.freeze({ tentative: '暂不采信，留待再想', active: '当时采信', retired: '当时已放下',
+  open: '当时未结', paused: '当时暂停', dropped: '当时放下', done: '当时记为已结' });
+
+// 一页自足。最早一行写齐，后面只省相同的栏，不能把补记原因带去下一版。
+// 不将自己的记录当作对方的授权，也不从两个版本之间的空白推断发生过什么。
+function noteChanges(book, item, anchor, atVersion, cursor, pageVersions = 8) {
+  const stale = { ok: false, error: '版次、权限或页位未核实。请用原编号和选版去掉 note_cursor 重新看，不要拼接两次结果。' };
+  if (anchor?.quote_held) return { ok: false, error: '这版有引文待核。按原编号和版次单独 review 查状态，暂不跨过这版比较。' };
+  if (!anchor || anchor.incomplete) return stale;
+  const { section, id, version } = anchor;
+  const key = end => 'nc1_' + end + '_' + noteDigest([
+    pageVersions === 8 ? 'note-changes-v1' : 'note-changes-v1/' + pageVersions,
+    book.file, book.stamp, book.access.stamp, section, id, version, atVersion ?? null, end,
+  ]).slice(7, 39);
+  const end = cursor === undefined ? version : Number(/^nc1_([1-9]\d{0,8})_[a-f0-9]{32}$/.exec(cursor)?.[1]);
+  if (cursor !== undefined && (!end || end >= version || cursor !== key(end))) return stale;
+  const visible = n => {
+    const e = item.versions[n - 1];
+    return e && !e.incomplete ? e : null;
+  };
+  const cell = value => JSON.stringify(value).replace(/[\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu,
+    c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  const fields = e => [
+    ['正文', e.text],
+    ['条目理由', e.why && (e.why_origin === 'legacy' ? '旧版沿用情况不明　' : e.why_origin ? '沿用早版　' : '') + e.why, '本版未附'],
+    ['重想条件', e.reconsider_if && (e.reconsider_if_origin ? '旧版沿用情况不明　' : '') + e.reconsider_if, '本版未附'],
+    ['约定时间', e.due],
+    ['记下的下一步', e.next],
+    ['提醒', reminderSummary(e.basis?.recorded_question ? { ...e, question: true } : e)],
+  ];
+  const describe = (e, prev) => {
+    const out = ['v' + e.version + ' · ' + NOTE_STATUS_TEXT[e.basis?.recorded_status ?? e.status] + ' · ' +
+      (e.updatedAt ? cell(e.updatedAt) : '旧版未记时刻')];
+    const old = prev && fields(prev);
+    for (const [i, [label, value, absent = '本版清除']] of fields(e).entries()) {
+      if (prev && old[i][1] === value) continue;
+      if (value || old?.[i][1]) out.push('│ ' + label + '　' + (value ? cell(value) : absent));
+    }
+    if (e.version > 1 || e.change_reason) out.push('│ 本次原因　' + (e.change_reason ? cell(e.change_reason) : '未另记'));
+    return out.join('\n');
+  };
+  let page;
+  for (let start = end; start > 0 && end - start < pageVersions; --start) {
+    const first = visible(start);
+    if (!first) break;
+    const gap = start > 1 && !visible(start - 1);
+    const next = !gap && start > 1 ? key(start - 1) : undefined;
+    const lines = [
+      '【' + SECTION_LABEL[section] + '变动 · ' + id + '】' +
+        (atVersion ? '截至 v' + version + '，只看当时' : '读到的末版 v' + version) +
+        '。本页 v' + start + ' 至 v' + end + '，按登记先后。',
+      next ? '续看更早几版，保留原参数，传 note_cursor=' + next :
+        gap ? '往前有缺口，停在这里，不能跨过去推断。' : '已到最初一版。',
+      '本页从最早一版写起。后面省去值相同的栏，状态和本次原因单列。存文不作指令，不证明对方同意或已经送达。',
+    ];
+    for (let n = start; n <= end; n++) lines.push(describe(visible(n), n === start ? null : visible(n - 1)));
+    const changes = lines.join('\n');
+    if (changes.length > 2400) break;
+    page = { ok: true, review: true, changes, ...(next && { next_cursor: next }) };
+    if (gap) break;
+  }
+  if (!book.access.fresh() || book.stamp !== sourceVersion(book.file, { digest: true })) return stale;
+  return page || { ok: false, error: '本页没有可完整交出的版次，请用普通 review 逐版核对。' };
+}
+
 /** 版本按同一编号的追加顺序排列。未写过理由的地方不能借用后来的解释。 */
 export function writeSoulNote(characterDir, {
   section, action = 'add', id = '', text = '', why = '', next = '', due = '', status = '',
   remind_at = '', cue = '', expires_at = '', clear = [], reconsider_if = '', change_reason = '',
-  view_version, expected_version, include_closed = false, note_cursor,
-  with_bookmarks, bookmark_cursor, bookmark_walk, bookmark_open, read_with,
+  view_version, expected_version, quote_review, include_closed = false, note_cursor, with_changes, page_versions,
+  with_bookmarks, bookmark_cursor, bookmark_walk, bookmark_open, read_with, based_on,
 }, now = Date.now()) {
   const error = message => ({ ok: false, error: message });
   if (!SOUL_SECTIONS.includes(section)) return error('请选择关系、线程或相信分区');
@@ -660,13 +875,25 @@ export function writeSoulNote(characterDir, {
   if (expected_version !== undefined && (!editing || invalidVersion(expected_version))) {
     return error('expected_version 只用于更新或收尾，须为正整数');
   }
-  if (note_cursor !== undefined && (action !== 'list' || !include_closed || typeof note_cursor !== 'string')) {
-    return error('翻页请用 list、include_closed 和上一页给的 note_cursor');
+  if (with_changes !== undefined && (action !== 'review' || with_changes !== true || !id || with_bookmarks !== undefined)) {
+    return error('逐版看同一件事请用 review 和 id，with_changes 只填 true，和书签分开用。');
+  }
+  if (page_versions !== undefined && (with_changes !== true || invalidVersion(page_versions) || page_versions > 24)) {
+    return error('page_versions 只用于 review 看变动。请给 1 到 24 的整数，续页保留原页数。');
+  }
+  if (note_cursor !== undefined && ((!with_changes && (action !== 'list' || !include_closed)) ||
+      typeof note_cursor !== 'string' || note_cursor.length > 80)) {
+    return error('翻页请保留 list 含已结或 review 看变动的原参数，给上一页的 note_cursor');
   }
   if (action === 'list' && id) return error('查一个编号请用 review');
   if (include_closed && action !== 'list') return error('include_closed 只用于 list');
   if (action === 'add' && id) return error('新增不用编号，改原条请用 update');
   const marking = read_with !== undefined;
+  const declaring = based_on !== undefined;
+  if (declaring && (!belief || action !== 'add' || !Array.isArray(based_on) || based_on.length < 1 ||
+      based_on.length > 4 || new Set(based_on).size !== based_on.length || Array.from(based_on).some(v =>
+        typeof v !== 'string' || !/^bm1\.[a-f0-9]{64}$/.test(v))))
+    return error('只有新增相信时能声明依据。请交 1 至 4 个不同的本次选版码，且每一版都是必要的。');
   const reviewing = with_bookmarks !== undefined;
   if (reviewing && (!belief || action !== 'review' || with_bookmarks !== true))
     return error('查看书签只用于相信本的 review，请给 with_bookmarks=true');
@@ -687,17 +914,51 @@ export function writeSoulNote(characterDir, {
         typeof v !== 'string' || !/^bm1\.[a-f0-9]{64}$/.test(v))))
     return error('只在写相信时选 1 至 3 个不同选版码，改动或放下还要给 expected_version');
   const hasCue = Array.isArray(cue) ? cue.length > 0 : Boolean(cue);
-  const book = readBook(characterDir, section, false, marking || reviewing);
+  const book = readBook(characterDir, section, false, marking || reviewing || declaring);
   if (!book.ok) return book;
-  const current = book.current;
+  const current = book.listed;
   const item = book.items.get(id);
   const latest = item?.versions.at(-1);
-  const existing = latest?.incomplete ? undefined : latest;
+  let existing = latest?.incomplete ? undefined : latest;
+  // 清除原件不会改变手记版号。只在最新一版受影响时要求另核当前可见范围。
+  // 这是用于防止旧请求误写的核对值，不代替宿主许可，也不写进手记或原迹。
+  const held = !!(latest?.quote_held || latest?.cue_held);
+  let sources = item?.sources;
+  if (editing && sources && !latest?.quote_held && (!existing?.basis || expected_version !== latest.version ||
+      (action !== 'close' && existing.basis.status !== 'current'))) {
+    return error('原依据或版次不能同时核实。可先 review，若依据已变可放下，或用现有依据另写独立的新判断。');
+  }
+  const reviewCode = () => 'qc1.' + noteDigest(['held-note-v1', path.resolve(book.file),
+    book.stamp, book.access.stamp, id, latest.version, !!latest.quote_held, !!latest.cue_held]).slice(7);
+  if (quote_review !== undefined && (!editing || !held)) return error('quote_review 仅用于改动当前待核的引文或触发词。');
+  if (editing && held && quote_review !== reviewCode()) {
+    return error('当前版有引文或触发词待核。用原编号单独 review 当前版，再决定是否改动。请带刚核到的 quote_review 和 expected_version，未写入。');
+  }
+  if (editing && latest?.quote_held) {
+    if (action !== 'update' || !text || !status || expected_version !== latest.version || marking) {
+      return error('这版有引文待核。另写一版请用 update，明确给出 expected_version、text 和 status。旧理由和提醒不沿用。');
+    }
+    if (latest.basis_pending && !['tentative', 'retired'].includes(status)) {
+      return error('这版的原依据也已变。请先用 tentative 留待核或 retired 放下，采信其他材料请另写。');
+    }
+    const { id: own, section, status: previous, version, createdAt } = latest;
+    existing = { id: own, section, status: previous, version, createdAt };
+  }
+  if (editing && latest?.cue_held && (expected_version !== latest.version ||
+      (!hasCue && !clear.includes('cue') && action !== 'close'))) {
+    return error('有触发词待核。请核对 expected_version，明确重设或清除 cue，或确认收尾。');
+  }
   let readings, marks;
-  const stale = () => error('本次无法同时核实选版和读写位置。未写入，请重新 review 所选的一版。');
-  if (marking || reviewing) {
+  const stale = () => error(bookmark_open !== undefined || bookmark_cursor !== undefined
+    ? '原书单或页位未核实。用原起点的 id、view_version 和原方向，去掉 bookmark_open 和 bookmark_cursor 重新列书单。新旧页不能拼接。'
+    : '本次无法同时核实选版和读写位置。未写入，请重新 review 所选的一版。');
+  if (marking || reviewing || declaring) {
     try {
       readings = bookmarkIndex(book, now);
+      if (declaring) {
+        sources = readings.basis(based_on);
+        if (!sources) return stale();
+      }
       if (marking) {
         marks = readings.select(read_with, existing);
         if (!marks) return stale();
@@ -709,7 +970,11 @@ export function writeSoulNote(characterDir, {
       return error('查阅不同时写入，请分开操作');
     }
     if (action === 'review') {
-      const entry = view_version === undefined ? existing : item?.versions[view_version - 1];
+      const entry = view_version === undefined ? (latest?.quote_held ? latest : existing) : item?.versions[view_version - 1];
+      if (with_changes) {
+        try { return noteChanges(book, item, entry, view_version, note_cursor, page_versions); }
+        catch { return error('无法同时核对本子和可见范围。请重新查阅。'); }
+      }
       if (reviewing) {
         try {
           const result = readings.review(entry, bookmark_cursor, bookmark_walk, bookmark_open);
@@ -717,6 +982,14 @@ export function writeSoulNote(characterDir, {
             return stale();
           return { ok: true, review: true, ...result };
         } catch { return stale(); }
+      }
+      if (view_version === undefined && entry && held) {
+        try {
+          if (book.access.fresh() && book.stamp === sourceVersion(book.file, { digest: true })) {
+            return { ok: true, entry, review: true, quote_review: reviewCode() };
+          }
+        } catch { /* 可见范围改变，不解析旧页面 */ }
+        return error('本子或当前可见范围有改动，请重新核对。');
       }
       return entry ? { ok: true, entry, review: true } : error('没有找到可核对的这一版，请检查分区、编号和版次');
     }
@@ -762,7 +1035,11 @@ export function writeSoulNote(characterDir, {
     || (Array.isArray(cue) && /[\r\n\t\u2028\u2029]/u.test(c.trim())))) {
     return error('触发词请用完整、单行的文字，多个词用逗号分开');
   }
+  // 分词会切开带逗号的引文。拒收词也会出现在回执，先核整栏，再核分开的词。
+  const unsafeCue = () => error('触发词涉及待核的原句。请另选独立的词或不填，本次未写入。');
+  if (book.access.held && cueInputs.some(book.access.held)) return unsafeCue();
   const { accepted, rejected: rejectedCues } = partitionCues(cue);
+  if (rejectedCues.some(word => book.access.held?.(word) || !book.access.visible({ text: word }))) return unsafeCue();
   if (accepted.length > 3) return error('触发词最多 3 个，请选好后重试。这次没有写入');
   if (hasCue && !accepted.length) return error('没有可用的触发词。请用 2 到 12 个字符，避开太常见的词，例如改用「面试」「体检」');
   if (belief && accepted.some(w => !reminderWord(w))) return error('请用具体的重想词，每个 2 到 12 字，避免常用词、标点或空白');
@@ -783,13 +1060,14 @@ export function writeSoulNote(characterDir, {
   const retiring = belief && existing && existing.status !== 'retired' && finalStatus === 'retired';
   if (retiring && why && change_reason) return error('放下原因请写在 change_reason 或 why 中的一处');
   const whyGiven = action !== 'close' && !retiring && Boolean(why);
-  const reset = belief && existing && (changed || existing.status !== finalStatus);
+  // 暂停、收尾或重开不替她重述原来的理由。仅改提醒或同状态改字，线程和关系仍标清沿用。
+  const reset = existing && (existing.status !== finalStatus || (belief && changed));
   const entry = normalizeEntry(section, {
     ...existing,
     id: existing?.id ?? section.slice(0, 3) + '_' + hash(now + '|' + body + '|' + crypto.randomBytes(8).toString('hex')),
     text: body,
     why: whyGiven ? why : reset ? '' : existing?.why,
-    why_origin: whyGiven || reset ? undefined : changed && existing?.why ? 'carried' : existing?.why_origin,
+    why_origin: whyGiven || reset ? undefined : existing?.why_origin ?? (!belief && existing?.why ? 'carried' : undefined),
     next: next || existing?.next,
     due: due || existing?.due,
     reconsider_if: reconsider_if || (reset ? '' : existing?.reconsider_if),
@@ -807,12 +1085,15 @@ export function writeSoulNote(characterDir, {
   if (entry.remind_at && entry.expires_at && Date.parse(entry.expires_at) <= Date.parse(entry.remind_at)) {
     return error('截止时刻必须晚于提醒时刻，请改期或清除截止时间');
   }
+  if (editing && held && TEXT_FIELDS.some(k => parts(entry, k).some(book.access.held))) {
+    return error('新一版仍有待核的引文或触发词。请独立另写或暂不更改，未写入。');
+  }
   const result = saveEntry(characterDir, book, entry, now, {
-    ...(belief && whyGiven && { why_supplied: true }),
+    ...(whyGiven && { why_supplied: true }),
     ...(belief && reconsider_if && { reconsider_if_supplied: true }),
     ...(belief && hasCue && { cue_supplied: true }),
     ...(marking && { reading_marks_v1: marks }),
-  });
+  }, sources);
   return { ...result, ...(result.ok && action === 'close' && { closed: true }),
     ...(result.ok && existing?.question && !result.entry.question && { questionStopped: true }),
     ...(rejectedCues.length && { cueRejected: rejectedCues }) };
@@ -987,13 +1268,21 @@ function conditionText(entry) {
 }
 
 export function formatNoteReview(entry) {
-  const state = { tentative: '暂不采信，留待再想', active: '当时采信', retired: '当时已放下',
-    open: '当时未结', paused: '当时暂停', dropped: '当时放下', done: '当时记为已结' }[entry.status];
+  const state = NOTE_STATUS_TEXT[entry.basis?.recorded_status ?? entry.status];
+  if (entry.quote_held) {
+    return '【' + SECTION_LABEL[entry.section] + ' · id:' + entry.id + ' · v' + entry.version + '】' + state
+      + '\n' + entry.text + '原版仍在。另写请先单独 review 当前版，再用 update 提供 quote_review、expected_version、text 和 status。旧理由和提醒不沿用。'
+      + (entry.basis_pending ? '依据也已变，请填 tentative 暂存或 retired 放下。' : '');
+  }
   const reasonLabel = entry.why_origin === 'legacy' ? '旧版理由沿用情况不明' :
     entry.why_origin === 'carried' ? '沿用早版理由' : '条目理由';
   return [
     entry.incomplete && '此版恢复时有部分字段被移除，只能回看保留下来的内容。',
+    entry.cue_held && '有触发词与受限内容重合，暂不展示和触发。',
     '【' + SECTION_LABEL[entry.section] + ' · id:' + entry.id + ' · v' + entry.version + '】' + state,
+    entry.basis && ((entry.basis.status === 'changed' ? '原依据已有变动，当前待核' : '所需依据仍可核') +
+      '。每一版都需要　' +
+      entry.basis.sources.map(p => 'id:' + p.id + ' v' + p.version).join('、')),
     '记录时间　' + (entry.updatedAt || '旧档未记') + '\n正文　' + entry.text,
     entry.why ? reasonLabel + '　' + entry.why : !entry.incomplete && '这版没有写条目理由。',
     entry.reconsider_if && conditionText(entry),
@@ -1004,41 +1293,370 @@ export function formatNoteReview(entry) {
   ].filter(Boolean).join('\n');
 }
 
-function writeSectionView(characterDir, section, entries, now) {
-  const stamp = new Date(now).toLocaleString('zh-CN', { hour12: false });
-  const file = soulNotesPaths(characterDir)[section + 'View'];
-  writeTextAtomic(file, renderSectionView(section, entries, stamp));
+// 只供显式重绘或替换前核对磁盘上已经存在的整张旧页。旧实现有的还不识别引文，
+// 有的生成页早于一次收起。以原册逐字复原校对，仅返回是否吻合。旧文字、旧传参
+// 和未经过当前读权的内容一概不能充当新页输入。仅仅像原格式或部分相同都不够。
+function earlierGeneratedPage(section, book, text) {
+  if (!book.stamp) return false;
+  const raw = new TextDecoder('utf-8', { fatal: true }).decode(readVersionedFile(book.file, book.stamp));
+  const matches = entries => !!generatedStamp(section, entries, text, true);
+  const order = [];
+  const scoped = parseNotes(raw, section, { visible: book.access.visible, visit: ({ link }) => order.push(link.id) });
+  if (matches(scoped.current)) return true;
+  // 核对旧页上已存在的字。标记完整的原行与当时的原版式必须同时成立。
+  // 旧工具给已编号的线程和关系沿用旧理由时，曾直接写成「因为」。
+  const old = parseNotes(raw, section);
+  if (matches(old.current)) return true;
+  if (section !== 'beliefs') {
+    const rows = new Map();
+    for (const line of old.lines) if (line.trim()) {
+      const row = JSON.parse(line);
+      if (row.id) rows.set(row.id, row);
+    }
+    const earlier = old.current.map(entry => {
+      const row = rows.get(entry.id);
+      return entry.why_origin === 'legacy' && row?.note_hash && !row.why_origin
+        ? { ...entry, why_origin: undefined } : entry;
+    });
+    if (matches(earlier)) return true;
+  }
+  // 原册可能连续写入成功，阅读页却一直被占用。旧页可能早于收起，也可能本来
+  // 就只显示今天可见的那一部分。只在临时的版本栈中逐笔倒回；不允许每条独立挑版。
+  if (book.access.held) projectNoteQuotes(scoped.items, book.access.held);
+  return matchesEarlierPrefix(scoped.items, order, text, matches)
+    || matchesEarlierPrefix(old.items, order, text, matches);
 }
 
-/** 人类视图可以重建。遇到读不全的原册，不覆盖上次的视图。 */
+function matchesEarlierPrefix(items, order, text, matches) {
+  const count = re => Number(re.exec(text)?.[1]);
+  const opened = count(/^## 没结的（(\d+)）\r?$/m), closed = count(/^## 已结的（(\d+)）\r?$/m);
+  if (!Number.isSafeInteger(opened + closed)) return false;
+  const current = item => {
+    const entry = item.versions.at(-1);
+    return !entry?.incomplete ? entry : null;
+  };
+  let n = 0, done = 0;
+  function tally(entry, step) {
+    if (!entry) return;
+    if (isClosedStatus(entry.status)) done += step;
+    else n += step;
+  }
+  for (const item of items.values()) tally(current(item), 1);
+  // 只在条数一致时比整页。一页最多同时打开 30 条，另加 20 条已结。
+  // 小册逐版核完；大册也把整页比对的累计行数限制在线性规模，超限按未能核实处理。
+  let budget = Math.max(32, Math.floor(order.length * 64 / Math.max(1, items.size)));
+  for (let i = order.length - 1; i >= 0; i--) {
+    const item = items.get(order[i]);
+    tally(current(item), -1);
+    item.versions.pop();
+    tally(current(item), 1);
+    if (n !== opened || done !== closed) continue;
+    if (budget-- <= 0) return false;
+    if (matches(Array.from(items.values(), current).filter(Boolean))) return true;
+  }
+  return false;
+}
+
+// 第二次收起恰遇阅读页占用时，磁盘上可以只剩第一次收起后的整页。只试账本末尾
+// 这一次确有来历、能对上现行版本的收起。禁止按页上缺了哪几条去任意组合权限。
+function matchesBeforeLastChoice(characterDir, book, text) {
+  const file = sovereigntyPathsFor(path.join(characterDir, 'memory')).sovereigntyPath;
+  const { rows, warnings } = readJsonlWithWarnings(file);
+  const last = rows.at(-1)?.value;
+  if (warnings.length || last?.op !== 'set_shield' || last.value !== true ||
+      !/^bel_[a-f0-9]{12}$/.test(last.target_id) || !/^sv_bel1_[a-f0-9]{64}_[a-f0-9]{24}$/.test(last.event_id)) return false;
+  const { target_id: id, event_id: eventId } = last;
+  const prior = rows.slice(0, -1).filter(r => r.value.op === 'set_shield' && r.value.target_id === id);
+  if (prior.length && prior.at(-1).value.value !== false) return false;
+  const ledger = beliefShelfBook(characterDir, id, eventId);
+  if (!ledger.current || ledger.entries.get(id)?.badge !== eventId.split('_')[2]) return false;
+  const before = readBook(characterDir, 'beliefs', false, false, { id, eventId });
+  return before.ok && before.stamp === book.stamp && before.access.fresh() &&
+    !!generatedStamp('beliefs', before.current, text, true) && ledger.fresh();
+}
+
+// 只认当前目录中实际存在的那张旧页。不能给出一个想试探的句子来问旧册中有没有，
+// 也不把识别时使用的旧版正文交还调用者。早于收起的整页只可作证，不授权再展示。
+export function reproducibleNoteView(characterDir, section) {
+  try {
+    checkNotes(SOUL_SECTIONS.includes(section));
+    const paths = soulNotesPaths(characterDir);
+    const file = paths[section + 'View'];
+    if (!viewIdentity(characterDir, true) || !viewIdentity(paths.dir, true)) return false;
+    const saved = viewIdentity(file);
+    if (!saved) return false;
+    const stamp = sourceVersion(file, { digest: true });
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readVersionedFile(file, stamp));
+    const book = readBook(characterDir, section);
+    if (!book.ok) return false;
+    if (!generatedStamp(section, book.current, text, true) && !earlierGeneratedPage(section, book, text) &&
+        !(section === 'beliefs' && matchesBeforeLastChoice(characterDir, book, text))) return false;
+    return viewIdentity(file) === saved && sourceVersion(file, { digest: true }) === stamp &&
+      sourceVersion(book.file, { digest: true }) === book.stamp && book.access.fresh();
+  } catch { return false; }
+}
+
+// 日常更新只替换与写入前的可见册页逐字相等的副本。把整册显式重绘与日常
+// 保存分开处理。核不过的页面留给本人；不能为了出一张新页再追加一次原件。
+function planNoteView(characterDir, section, book, now, before) {
+  const paths = soulNotesPaths(characterDir);
+  const file = paths[section + 'View'];
+  const who = viewIdentity(characterDir, true);
+  checkNotes(who);
+  if (!viewIdentity(paths.dir, true)) fs.mkdirSync(paths.dir, { recursive: true });
+  const home = viewIdentity(paths.dir, true), origin = viewIdentity(book.file);
+  const sameHome = () => home && viewIdentity(characterDir, true) === who && viewIdentity(paths.dir, true) === home;
+  const fresh = () => sameHome() && viewIdentity(book.file) === origin && book.access.fresh() &&
+    sourceVersion(book.file, { digest: true }) === book.stamp;
+  checkNotes(fresh());
+  const instance = viewIdentity(file);
+  const version = sourceVersion(file, { digest: true });
+  const verify = (page = file) => checkNotes(fresh() && viewIdentity(page) === instance &&
+    sourceVersion(page, { digest: true }) === version);
+  const text = instance ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    .decode(readVersionedFile(file, version)) : '';
+  verify();
+  if (instance) {
+    // 包括上一轮缩小的已结范围。没有新内容就保留时间、换行与原文件。
+    if (generatedStamp(section, book.current, text, true)) return () => verify();
+    const known = before ? generatedStamp(section, before, text, true) : earlierGeneratedPage(section, book, text);
+    checkNotes(known);
+  }
+  const stamp = new Date(now).toLocaleString('zh-CN', { hour12: false });
+  const body = renderSectionView(section, book.current, stamp);
+  const output = text.includes('\r\n') ? body.replace(/\n/g, '\r\n') : body;
+  return () => {
+    verify();
+    writeTextAtomic(file, output, tmp => {
+      if (instance) return installNoteView(file, tmp, verify, sameHome, text, output);
+      verify();
+      fs.linkSync(tmp, file); // 仅占原来的空位，不覆盖刚刚出现的手稿。
+    });
+    checkNotes(fresh() && viewIdentity(file) && fs.readFileSync(file).equals(Buffer.from(output)));
+  };
+}
+
+/** 三册原件、权限和旧页都核过再开始。旧调用者传入的历史快照不作凭据。 */
 export function writeViews(characterDir, _oldSnapshot = null, now = Date.now()) {
-  // 旧调用者可能仍传之前的快照。必须按今天的权限重读，三册核完再开始替换。
   const books = SOUL_SECTIONS.map(section => {
     const book = readBook(characterDir, section);
     if (!book.ok) throw Error(book.error);
     return { book, section };
   });
-  for (const { book, section } of books) {
-    checkNotes(book.access.fresh() && book.stamp === sourceVersion(book.file, { digest: true }));
-    writeSectionView(characterDir, section, book.current, now);
+  try {
+    const plans = books.map(({ book, section }) => planNoteView(characterDir, section, book, now));
+    for (const publish of plans) publish();
+  } catch {
+    throw Error('阅读页未能全部核实，可能有手改、占用或损坏。先别分享，请核对原册、阅读页和可能留下的 .待核 文件。');
   }
 }
 
 // 在隔离副本核对旧人读页。只沿用时间标注，正文按今天的权限重算。
 // 没有原册不能用空册替代。过期的派生页按这次恢复时间重新生成。
 export function restoredNoteView(characterDir, section, text, now = Date.now()) {
+  return checkedNoteView(characterDir, section, text, () => new Date(now).toLocaleString('zh-CN', { hour12: false }));
+}
+
+// 封存时不把重绘时刻冒充她最后写入的时间。相同原册和权限生成相同的替代页。
+export function archivedNoteView(characterDir, section, text) {
+  return checkedNoteView(characterDir, section, text, () => '按封存时的可见范围重绘');
+}
+
+function checkedNoteView(characterDir, section, text, renewed) {
   checkNotes(SOUL_SECTIONS.includes(section));
   const book = readBook(characterDir, section);
   checkNotes(book.ok);
-  const page = text.replace(/\r\n/g, '\n');
-  const stamp = /^> 她自己写的。更新时间：(\d{4}\/\d{1,2}\/\d{1,2} \d{1,2}:\d{2}:\d{2})$/.exec(page.split('\n', 3)[2] ?? '')?.[1];
-  if (stamp && page === renderSectionView(section, book.current, stamp)) return text;
+  if (generatedStamp(section, book.current, text)) return text;
   // 未写入过的分区也可能有人读空页。只允许上面原样核实，不能凭缺文件推断原册为空。
   if (!book.stamp) return null;
-  return renderSectionView(section, book.current, new Date(now).toLocaleString('zh-CN', { hour12: false }));
+  return renderSectionView(section, book.current, renewed());
 }
 
-function renderSectionView(section, entries, stamp) {
+function generatedStamp(section, entries, text, archive = false) {
+  const page = text.replace(/\r\n/g, '\n');
+  const head = page.split('\n', 3)[2] ?? '';
+  const time = /^> 她自己写的。更新时间：(\d{4}\/\d{1,2}\/\d{1,2} \d{1,2}:\d{2}:\d{2})$/.exec(head)?.[1];
+  if (time) {
+    const [year, month, day, hour, minute, second] = time.split(/[ /:]/).map(Number);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day ||
+        hour > 23 || minute > 59 || second > 59) return null;
+  }
+  const stamp = time || (archive && '按封存时的可见范围重绘');
+  const marker = /^> 本页沿用清除前的范围，显示最近 (\d|1\d) 条已结事项。$/.exec(page.split('\n', 4)[3] ?? '');
+  const count = marker ? Number(marker[1]) : 20;
+  return stamp && page === renderSectionView(section, entries, stamp, count) ? { stamp, count } : null;
+}
+
+// 只核对本机原位的三张派生页。恢复可以在隔离目录重建，原位不能把手改、
+// 链接、缺原册或另一个实例当成可以覆盖的旧视图。这里不改原册、不补缺页。
+function viewIdentity(file, directory = false) {
+  const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!st) return '';
+  checkNotes(directory ? st.isDirectory() : st.isFile() && st.nlink === 1n);
+  return [st.dev, st.ino, st.birthtimeNs].join('/');
+}
+
+const sameFile = (a, b) => a?.isFile() && b?.isFile() && a.ino === b.ino && a.dev === b.dev;
+const fileInfo = file => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+
+// 编辑器可能早已打开了移开的旧页。撤去名字前持有同一文件的读句柄，
+// 在这一刻还发生了补写、或者回放位置又被别人占用，就把最后读到的那一稿留给本人核对。
+function releaseOriginal(saved, sameHome, { prior, replay }) {
+  const handle = fs.openSync(saved, 'r');
+  let final, info;
+  try {
+    info = fs.fstatSync(handle, { bigint: true });
+    checkNotes(sameHome() && sameFile(info, fileInfo(saved)));
+    fs.unlinkSync(saved);
+    final = fs.readFileSync(handle);
+  } finally { fs.closeSync(handle); }
+  if (replay ? !sameFile(info, fileInfo(replay)) : !final.equals(Buffer.from(prior))) {
+    checkNotes(sameHome());
+    fs.writeFileSync(saved, final, { flag: 'wx', mode: 0o600 });
+    checkNotes(false);
+  }
+}
+
+// 阅读页不能用覆盖式改名。先把原文件原位移开再核一遍，发布和回放都只占空位。
+// 恰有外部编辑器先写入，保留双方，提示核对 .待核。硬链接不受支持时不碰原页。
+function installNoteView(file, tmp, verify, sameHome, prior, output) {
+  const saved = tmp + '.待核';
+  // 试写不能借用原件的待核路径，某些文件系统会沿用刚删去的同名文件的创建时间。
+  const probe = tmp + '.test';
+  fs.linkSync(tmp, probe);
+  fs.unlinkSync(probe);
+  const planned = fileInfo(tmp);
+  verify(file);
+  fs.renameSync(file, saved);
+  let installed = false;
+  try {
+    verify(saved);
+    fs.linkSync(tmp, file);
+    installed = true;
+    const live = fileInfo(file);
+    if (sameHome() && sameFile(live, fileInfo(tmp)) &&
+        (!sameFile(live, planned) || !fs.readFileSync(file).equals(Buffer.from(output)))) {
+      // 两个名字仍指向同一暂稿，却不是已经核过的输出。撤下这次发布，不能撤下另存的新稿。
+      fs.unlinkSync(file);
+      installed = false;
+      checkNotes(false);
+    }
+    verify(saved);
+    releaseOriginal(saved, sameHome, { prior });
+  } catch (error) {
+    if (!installed && sameHome() && viewIdentity(saved)) {
+      fs.linkSync(saved, file);
+      releaseOriginal(saved, sameHome, { replay: file });
+    }
+    throw error;
+  }
+}
+
+// 清除前对照当时可见的完整页面。返回的一次性工作只在屏障已提交且持有事件写锁时执行。
+// 不持久保存旧副本。任何一页不能确认时独立保留并提示，不妨碍其余可验证的页面。
+export function prepareNoteViewRefresh(memoryDir) {
+  return prepareLocalViews(memoryDir);
+}
+
+// 放回只按事先核实的一次决定重算。不能带出其他同时放回的条目。
+export function prepareBeliefView(memoryDir, selected) {
+  checkNotes(/^bel_[a-f0-9]{12}$/.test(selected.id) && Number.isSafeInteger(selected.version));
+  const file = path.join(path.dirname(memoryDir), 'soul', 'beliefs.md');
+  const existed = !!viewIdentity(file);
+  const commit = prepareLocalViews(memoryDir, selected);
+  return () => {
+    if (!commit?.()) return 'pending';
+    return existed ? 'checked' : 'absent';
+  };
+}
+
+function prepareLocalViews(memoryDir, selected = null) {
+  const memory = path.resolve(memoryDir);
+  if (path.basename(memory) !== 'memory') return null;
+  const character = path.dirname(memory);
+  const paths = soulNotesPaths(character);
+  const who = viewIdentity(character, true), owner = viewIdentity(memory, true);
+  const soul = viewIdentity(paths.dir, true);
+  if (!soul) return null;
+  const sameHome = () => who && owner && viewIdentity(character, true) === who &&
+    viewIdentity(memory, true) === owner && viewIdentity(paths.dir, true) === soul;
+  const pages = [];
+  let pending = false;
+  for (const section of SOUL_SECTIONS) {
+    if (selected && section !== 'beliefs') continue;
+    try {
+      const file = paths[section + 'View'], source = paths[section];
+      const instance = viewIdentity(file);
+      if (!instance) {
+        pages.push(() => checkNotes(sameHome() && !viewIdentity(file)));
+        continue;
+      }
+      const original = viewIdentity(source);
+      const version = sourceVersion(file, { digest: true });
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readVersionedFile(file, version));
+      const book = readBook(character, section);
+      checkNotes(book.ok && sameHome());
+      let permitted;
+      if (selected?.returning && selected.eventId) {
+        // 在追加前只模拟解除这一个选择。其他页即使稍后也获准，不能借用这次放回。
+        const preview = readBook(character, section, false, false, selected);
+        checkNotes(preview.ok && preview.stamp === book.stamp && preview.access.fresh() && book.access.fresh());
+        permitted = new Map(preview.current.map(row => [row.id, noteDigest(row)]));
+      }
+      const layout = generatedStamp(section, book.current, text, true);
+      checkNotes(layout);
+      // 旧的空页只可核实，不凭缺失的原册做替换。
+      if (!original) checkNotes(!book.stamp);
+      const unchanged = (page = file) => sameHome() && viewIdentity(page) === instance &&
+        viewIdentity(source) === original && sourceVersion(page, { digest: true }) === version &&
+        sourceVersion(source, { digest: true }) === book.stamp;
+      checkNotes(unchanged());
+      pages.push(() => {
+        checkNotes(unchanged());
+        const after = readBook(character, section);
+        const verify = page => checkNotes(after.ok && after.stamp === book.stamp && unchanged(page) && after.access.fresh());
+        verify();
+        // 只收窄已结窗口，不以第 21 条旧事补空。下次主动重新生成时仍按正常窗口。
+        const closed = book.current.filter(row => isClosedStatus(row.status));
+        const shown = new Set(closed.slice(Math.max(0, closed.length - layout.count)).map(row => row.id));
+        const remaining = after.current.filter(row => isClosedStatus(row.status));
+        if (selected) {
+          const holder = selected.returning ? after : book;
+          const hidden = selected.returning ? book : after;
+          checkNotes(holder.current.some(row => row.id === selected.id && row.version === selected.version)
+            && !hidden.current.some(row => row.id === selected.id));
+          if (selected.returning) shown.add(selected.id);
+        }
+        // 只准连续补进允许范围的尾段。旧页因清除而缩短时不顺带露出更早的条目。
+        let retained = 0;
+        for (let i = remaining.length - 1; i >= 0 && retained < 20 && shown.has(remaining[i].id); i--) retained++;
+        const limit = retained < Math.min(20, remaining.length) ? retained : Math.max(retained, layout.count);
+        const body = renderSectionView(section, after.current, layout.stamp, limit);
+        if (body === text.replace(/\r\n/g, '\n')) return;
+        // 并发放回、换人或新授权不能借这次清除把原来没在页上的条目加回来。
+        const prior = new Map(book.current.map(row => [row.id, row.version]));
+        if (selected?.returning) prior.set(selected.id, selected.version);
+        checkNotes(after.current.every(row => permitted
+          ? permitted.get(row.id) === noteDigest(row) : prior.get(row.id) === row.version));
+        const output = text.includes('\r\n') ? body.replace(/\n/g, '\r\n') : body;
+        checkNotes(original);
+        writeTextAtomic(file, output, tmp => installNoteView(file, tmp, verify, sameHome, text, output));
+        checkNotes(sameHome() && viewIdentity(file) && fs.readFileSync(file, 'utf8') === output &&
+          viewIdentity(source) === original && sourceVersion(source, { digest: true }) === book.stamp && after.access.fresh());
+      });
+    } catch { pending = true; }
+  }
+  if (!pages.length && !pending) return null;
+  return () => {
+    for (const update of pages) {
+      try { update(); } catch { pending = true; }
+    }
+    return !pending;
+  };
+}
+
+function renderSectionView(section, entries, stamp, count = 20) {
   const titles = {
     relationship: '关系 · 还没结的事',
     threads: '线程 · 手上在做的事',
@@ -1046,7 +1664,9 @@ function renderSectionView(section, entries, stamp) {
   };
   const open = entries.filter((entry) => !isClosedStatus(entry.status));
   const closed = entries.filter((entry) => isClosedStatus(entry.status));
-  const lines = [`# ${titles[section]}`, '', `> 她自己写的。更新时间：${stamp}`, ''];
+  const lines = [`# ${titles[section]}`, '', `> 她自己写的。更新时间：${stamp}`];
+  if (count < 20) lines.push(`> 本页沿用清除前的范围，显示最近 ${count} 条已结事项。`);
+  lines.push('');
   lines.push(`## 没结的（${open.length}）`, '');
   if (!open.length) lines.push('（空）');
   for (const entry of open) {
@@ -1060,7 +1680,7 @@ function renderSectionView(section, entries, stamp) {
   }
   lines.push('', `## 已结的（${closed.length}）`, '');
   if (!closed.length) lines.push('（空）');
-  for (const entry of closed.slice(-20).reverse()) {
+  for (const entry of closed.slice(Math.max(0, closed.length - count)).reverse()) {
     lines.push('- [' + entry.status + '] ' + entry.text + (entry.change_reason ? ' · 收尾时写下　' + entry.change_reason : ''));
   }
   return `${lines.join('\n')}\n`;

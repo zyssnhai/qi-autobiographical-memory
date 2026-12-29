@@ -3,12 +3,53 @@
  * 权限、判断或排序。这里不放行内容，调用方仍须逐项过闸。
  */
 import path from 'node:path';
+import { statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { storedSendFields } from './memory-tape-fields.js';
 import { accountScopeOf } from './qq-account-scope.js';
 import { promptReaderKey, receiptVersion, visibilityFingerprint } from './memory-sovereignty.js';
 import { dialogueReceipts, receiptAttribution } from './memory-inbox.js';
-import { computeTextHash, computeTraceHash, freezeReadRecord, mapLegacyArchiveRecord, readMemoryLines, readVersionedFile,
+import { computeTextHash, computeTraceHash, freezeReadRecord, qqReplyOrderUnknown, mapLegacyArchiveRecord, readMemoryLines, readVersionedFile,
   readTracesWithIntegrityCheck, sourceReadBinding, sourceVersion, traceTurnLayout, validTextHash } from './memory-trace.js';
 export { sourceVersion };
+
+/** 一份提示一次使用。先取版再读，临提交只复核实际读过的来源。
+ * 缺件也是版本；可选材料连取版都失败时由读者整段跳过，不给旧文兜底。
+ * 同一文件再次被用到时，不能把首次取版覆盖成新版本。 */
+export function promptReadSet() {
+  const versions = new Map();
+  const selections = [];
+  const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const version = file => sourceVersion(file, { digest: true });
+  return {
+    watch(...files) {
+      const added = files.filter(file => !versions.has(file)).map(file => [file, version(file)]);
+      for (const [file, value] of added) versions.set(file, value);
+    },
+    // 候选本里一条没用到的变化不应挤掉另一条到时提醒。仅当候选文件变过，
+    // 用原时点和占位前的条件重算。比较展示内容和收据，不给改过的那一版沿用旧收据。
+    select(files, prepare) {
+      const snapshot = () => JSON.stringify(files.map(version));
+      const before = snapshot();
+      const result = prepare();
+      // 挑选前后两版不同时，纵然后来又退回，也必须重算。
+      const stable = before === snapshot();
+      const expected = digest(result);
+      selections.push(() => {
+        const now = snapshot();
+        return (stable && now === before) || (digest(prepare()) === expected && now === snapshot());
+      });
+      return result;
+    },
+    current() {
+      try {
+        for (const same of selections) if (!same()) return false;
+        for (const [file, value] of versions) if (version(file) !== value) return false;
+        return true;
+      } catch { return false; }
+    },
+  };
+}
 
 const archives = new Map();
 const traces = new Map();
@@ -78,6 +119,49 @@ export function visitBoundArchive(file, expected, visit) {
 
 export function archiveSource(file) {
   return snapshot(archives, file, parseArchive);
+}
+
+// 认领只核当前卡和本批指定的编号，以及可能同属一轮的异号旧副本。
+// 小档复用现有快照。大档逐行过一次，只留相关行；换角色、换卡或换档必须重选。
+const judgmentWindows = new Map();
+export function judgmentArchive(file, hot, requested = []) {
+  const key = sourceVersion(file);
+  if (!key) { judgmentWindows.delete(file); return null; }
+  if (archives.get(file)?.key === key || statSync(file).size <= 8 * 1024 * 1024) {
+    judgmentWindows.delete(file);
+    return archiveSource(file);
+  }
+  const hotIds = new Set(hot.map(row => row?.id).filter(Boolean));
+  const cold = new Set(requested.filter(id => id && !hotIds.has(id)));
+  const ids = new Set([...hotIds, ...cold]);
+  const times = new Set(hot.map(row => row?.createdAt).filter(Boolean));
+  const scope = createHash('sha256').update(JSON.stringify([[...hotIds].sort(), [...cold].sort(), [...times].sort()])).digest('hex');
+  const hit = judgmentWindows.get(file);
+  if (hit?.key === key && hit.scope === scope) return hit;
+  judgmentWindows.delete(file);
+  let incomplete = false;
+  // 仅在全档里的目标要先确定时间。异号同轮副本可能在它前面，不能漏过已经收起的一份。
+  if (cold.size) {
+    const lookup = parseArchive(file, sourceReadBinding(file, key), row => {
+      if (cold.delete(row.id) && row.createdAt) times.add(row.createdAt);
+    });
+    incomplete = lookup.incomplete;
+    if (sourceVersion(file) !== key) throw new Error('无法核对档案中的原件');
+  }
+  const rows = [];
+  let bytes = 0;
+  const read = parseArchive(file, sourceReadBinding(file, key), row => {
+    if (!ids.has(row.id) && !times.has(row.createdAt)) return;
+    // 同号或同一时间碰到异常多的副本时不能截到一半还说已核完。
+    if (bytes > 24 * 1024 * 1024) return;
+    bytes += Buffer.byteLength(JSON.stringify(row));
+    if (bytes <= 24 * 1024 * 1024) rows.push(freezeReadRecord(row));
+  });
+  if (sourceVersion(file) !== key) throw new Error('认领核对期间档案有变');
+  const selected = Object.freeze({ key, scope, rows: Object.freeze(rows), incomplete: incomplete || read.incomplete || bytes > 24 * 1024 * 1024 });
+  judgmentWindows.set(file, selected);
+  if (judgmentWindows.size > 4) judgmentWindows.delete(judgmentWindows.keys().next().value);
+  return selected;
 }
 
 export function traceSource(file) {
@@ -257,6 +341,77 @@ export function dialogueProof(r, layout) {
   return { slots, times, scoped, canonical };
 }
 
+// 只做当轮展示比较。登录、会话、发言侧、消息号、时间和原话都要相同。
+// 不产生读权，不写入检索结果，也不据此给两个历史来源连边。
+function ownerTurnKey(account, key, at, id, text, stamp, original) {
+  if (!account || typeof key !== 'string' || !/^private:[1-9]\d*$/.test(key) ||
+      !localMessageId(id) || typeof text !== 'string' || !text || !text.isWellFormed() ||
+      typeof at !== 'string' || !Number.isSafeInteger(Date.parse(at)) || new Date(at).toISOString() !== at ||
+      (original !== undefined && original !== stamp) || stamp !== computeTextHash(text)) return null;
+  return createHash('sha256').update(JSON.stringify(['qq-owner-turn-v1', account, key, id, at, text])).digest('hex');
+}
+
+// 同卡的后一句仍然只表示同一份收件。捎带它的卡只有在另一处也显示了
+// 这两个相邻的完整栏位时才折叠。缺署名不推定为本人，发送入口与补发标记必须相同。
+function pairKey(owner, ref, at, text, stamp = ref.text_hash) {
+  const { qq_send: send } = storedSendFields(ref, true);
+  if (!owner || typeof at !== 'string' || send === null || !localMessageId(ref.message_id) || !text || typeof text !== 'string' ||
+      !text.isWellFormed() || ref.truncated || !Number.isSafeInteger(Date.parse(at)) ||
+      new Date(at).toISOString() !== at || stamp !== computeTextHash(text) ||
+      (ref.original_text_hash !== undefined && ref.original_text_hash !== stamp)) return null;
+  return createHash('sha256').update(JSON.stringify(['qq-pair-v1', owner, ref.message_id, at, text,
+    send?.via, send?.replayed])).digest('hex');
+}
+
+export function cardOwnerTurn(row) {
+  if (!row || row.source !== 'qq-owner' || row.platform !== 'qq' || row.private !== true || row.isSelf !== false ||
+      row.isOwner === false || row.mergedFrom?.length || row.sensitive || row.manual ||
+      !Array.isArray(row.messageRefs) || row.messageRefs.length !== (row.botReply ? 2 : 1)) return null;
+  const ref = row.messageRefs[0], scope = accountScopeOf(row);
+  if (!scope || ref?.qq_scope !== scope || [row.qq_scope, ref.qqScope].some(k => k !== undefined && k !== scope) ||
+      (row.conversation_key !== undefined && row.conversation_key !== row.conversationKey)) return null;
+  if (ref.truncated || Object.hasOwn(ref, 'qq_send')) return null;
+  const owner = ownerTurnKey(scope, row.conversationKey, row.createdAt, ref.message_id, row.text, ref.text_hash, ref.original_text_hash);
+  if (!owner || !row.botReply) return owner;
+  const reply = row.messageRefs[1];
+  if (!reply || reply.message_id === ref.message_id || reply.qq_scope !== scope ||
+      (reply.qqScope !== undefined && reply.qqScope !== scope) || !/^[a-f0-9]{20}$/.test(reply.inbox_key) ||
+      qqReplyOrderUnknown(row)) return null;
+  return pairKey(owner, reply, row.botReplyAt, row.botReply);
+}
+
+// 一段可能有好几次同文来信。只有完整、逐句核对过的原迹能说明显示了哪些收件。
+export function traceOwnerTurns(row, shown) {
+  const p = row?.payload;
+  if (!p || row.epistemic_degraded || row.privacy_domain !== 'shared_with_owner' ||
+      shown.excerpt || shown.fromReceipts || shown.epistemic_degraded || shown.trace_id !== row.trace_id ||
+      shown.text !== p.text || !shown.turnLayout?.length || shown.turnLayout.length !== p.turns?.length ||
+      [p.qqScope, row.qqScope, row.qq_scope].some(tag => tag !== undefined && tag !== p.qq_scope)) return null;
+  const { turnLayout } = traceTurnLayout(row);
+  if (!turnLayout?.length || turnLayout.some((part, i) => {
+    const other = shown.turnLayout[i];
+    return !other || other.prefix !== part.prefix || other.length !== part.length || other.self !== part.self;
+  })) return null;
+  const { canonical, scoped, slots } = dialogueProof(row, turnLayout);
+  if (!canonical || !scoped) return null;
+  const keys = p.turns.map((turn, i) => {
+    if (turn.attribution !== 'owner' || turn.is_self !== false || slots.get(turn.message_id) !== i ||
+        turn.truncated || Object.hasOwn(turn, 'qq_send') || shown.turnLayout[i].excerpt || shown.turnLayout[i].self !== false) return null;
+    return ownerTurnKey(p.qq_scope, p.conversation_key, turn.at, turn.message_id, turn.text,
+      turn.text_hash ?? computeTextHash(turn.text), turn.original_text_hash);
+  });
+  for (let i = 1; i < keys.length; i++) {
+    const before = p.turns[i - 1], next = p.turns[i];
+    if (!keys[i - 1] || before.attribution !== 'owner' || next.attribution !== 'self' ||
+        next.is_self !== true || shown.turnLayout[i].excerpt || slots.get(next.message_id) !== i ||
+        next.at <= before.at || next.reply_to_message_ids !== undefined || next.reply_incomplete !== undefined ||
+        (next.reply_to_message_id !== undefined && next.reply_to_message_id !== before.message_id)) continue;
+    const pair = pairKey(keys[i - 1], next, next.at, next.text, next.text_hash ?? computeTextHash(next.text));
+    if (pair) keys[i - 1] = keys[i] = pair;
+  }
+  return keys.some(Boolean) ? keys : null;
+}
+
 // 新指针锚定的是当时那份资料。评分、清晰度与入档动作本身不改变出处。
 // 只把摘要交给派生记录，不把原句、平台号、会话或账号复制过去。
 export function memoryReferenceKey(row) {
@@ -322,6 +477,17 @@ export function sourceRelation(a, b) {
   return overlap ? 'shared_marker' : 'different_records';
 }
 
+// 调用方只在内存中核本次来源。这个底层读者与 archiveSource 一样，
+// 返回尚未经过读权选择的原件；不能直接拿来展示。
+export function referenceCardSource(dir) {
+  const file = path.join(dir, 'memory-card.json');
+  const stamp = sourceVersion(file, { digest: true });
+  if (!stamp) return null;
+  const card = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readVersionedFile(file, stamp)));
+  if (!Array.isArray(card?.records) || sourceVersion(file, { digest: true }) !== stamp) throw Error('热卡无法核对');
+  return { rows: card.records, stamp };
+}
+
 export function memoryReferenceReader(dir, gate, context, {
   tracesPath = path.join(dir, 'traces.jsonl'), archivePath = path.join(dir, 'memory-card-full.jsonl'),
 } = {}) {
@@ -329,13 +495,7 @@ export function memoryReferenceReader(dir, gate, context, {
   function load() {
     traces = tracesPath ? traceSource(tracesPath) : null;
     archive = archivePath ? archiveSource(archivePath) : null;
-    const file = path.join(dir, 'memory-card.json');
-    const stamp = sourceVersion(file, { digest: true });
-    if (stamp) {
-      const card = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readVersionedFile(file, stamp)));
-      if (!Array.isArray(card?.records) || sourceVersion(file, { digest: true }) !== stamp) throw Error('热卡无法核对');
-      hot = { rows: card.records };
-    }
+    hot = referenceCardSource(dir);
     loaded = true;
   }
   return (id, { key, view } = {}) => {

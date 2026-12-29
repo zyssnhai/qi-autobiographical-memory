@@ -11,7 +11,7 @@
  * 这个模块不依赖宿主（DSH/插件/桥接），可以被单测、插件和桥接同时引用。
  */
 import { accountScopeOf } from './qq-account-scope.js';
-import { inboxSendFields, rawOnlyMessage, sendLabel, storedSendFields } from './memory-tape-fields.js';
+import { inboxSendFields, rawOnlyMessage, receivedAuthor, redactVectorText, sendLabel, storedSendFields } from './memory-tape-fields.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -105,19 +105,7 @@ function dateOnly(value) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-/** 向量记忆比日志更敏感：入库前最少去掉密钥形状、手机号和长串。 */
-export function redactVectorText(text, { maxChars = 1200 } = {}) {
-  let s = String(text ?? '')
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
-    .replace(/\r\n?/g, '\n');
-  s = s.replace(/\b(token|password|passwd|secret|api[_-]?key|cookie|authorization|bearer)\b\s*[:=：]\s*[^\s，。；]+/gi, '$1=[已隐藏]');
-  s = s.replace(/(密码|口令|密钥|令牌|验证码)\s*(?:是|为|[:=：])\s*[^\s，。；]+/g, '$1=[已隐藏]');
-  s = s.replace(/\b(?:sk|ghp|gho|xoxb|xoxp)[-_][A-Za-z0-9_-]{8,}\b/g, '[令牌已隐藏]');
-  s = s.replace(/\b1[3-9]\d{9}\b/g, '[手机号已隐藏]');
-  s = s.replace(/\b[A-Za-z0-9+/_-]{32,}={0,2}\b/g, '[长串已隐藏]');
-  const trimmed = s.trim();
-  return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars)}…` : trimmed;
-}
+export { redactVectorText };
 
 export function normalizeVectorMemoryConfig(input = {}) {
   const raw = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
@@ -206,7 +194,7 @@ function importanceForSource(source, { isOwner = false, direct = false } = {}) {
 
 // 原件上的标志可能在摘取向量字段时丢失。外部编码、旧向量、自动查询都用同一判定。
 export function isVectorMessage(item) {
-  return !rawOnlyMessage(item);
+  return !rawOnlyMessage(item) && receivedAuthor(item) !== 'conflict';
 }
 
 export function mayEncodeVectorText(item) {

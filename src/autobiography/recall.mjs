@@ -652,13 +652,19 @@ export function recall(records, opts) {
 // projection used for selection. The public result never contains the index.
 // A trusted reader may close additional chronology boundaries. This can
 // only suppress neighbours, never grant access to a record.
-export function readWithIndex(records, input, background, timeStops, boundary) {
+export function readWithIndex(records, input, background, timeStops, boundary, retired) {
   const query = input && Object.hasOwn(input, 'fromRecord') ? selectedRetelling(records, input) : request(input);
   // An adapter may already have verified the receipts against its complete
   // snapshot. A skinny index need not contain the endpoints themselves.
   if (boundary) {
     check(!query.start && query.opts.mode === 'retell' && query.opts.kind === 'speech' && query.opts.currentOnly === true);
     narrowRetelling(query, boundary);
+  }
+  // A retired decision can still explain another one. Keep it in the
+  // graph and only omit it from the host's review queue before pagination.
+  if (query.mode === 'review' && retired?.size) {
+    const prior = query.eligible;
+    query.eligible = row => !retired.has(row.id) && prior(row);
   }
   if (query.centered) query.timeStops = timeStops;
   const { scope, knownAt } = query.opts;

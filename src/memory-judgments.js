@@ -17,7 +17,7 @@
  * 递给她（见 bridge 的 herMemoryPendingBlock）。
  */
 import crypto from 'node:crypto';
-import { cardSourceKey as reviewSourceKey } from './autobiography/source.mjs';
+import { cardSourceKey as reviewSourceKey, sourceFits } from './autobiography/source.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { appendMemoryLines, isCollectedMemory, qqReplyOrderUnknown, readMemoryLines, validTextHash } from './memory-trace.js';
@@ -39,11 +39,29 @@ export function hadJudgmentJournal(dir) {
   } catch { return false; }
 }
 
+// 更早的判断没有整卡摘要。只能用当时独立写下的入档时点识别可疑补答。
+// 自署时间可以补录，lastSeenAt 可能只是又看了一眼。二者都不能证实附文已存在。
+function attachedAt(row) {
+  if (!row?.botReply || !['qq-owner', 'pet-owner'].includes(row.source)) return null;
+  const at = row.botReplyAt;
+  return typeof at === 'string' && /(?:Z|[+-]\d\d:\d\d)$/.test(at) && Number.isFinite(Date.parse(at)) ? at : null;
+}
+
+// 只收紧现行展示、索引和选材。原分数及保全意愿仍随原卡存储，不把不确定说成改口。
+export function judgmentApplies(row, entry) {
+  if (!entry) return true;
+  if (Object.hasOwn(entry, 'recorded_source') || Object.hasOwn(entry, 'reviewed_source')) return sourceFits(row, entry);
+  const reply = attachedAt(row);
+  if (!reply || !Object.hasOwn(entry, 'recorded_at')) return true;
+  const at = entry.recorded_at;
+  return typeof at === 'string' && /(?:Z|[+-]\d\d:\d\d)$/.test(at) && Date.parse(at) > Date.parse(reply);
+}
+
 // 同号换过来源号会改变别名的唯一性。判断写入时有原件摘要的，还要识别
 // 没换号、没改卡片时间却改过正文或附文的情况。缓存中只保留比较凭据。
 export function judgmentReviewKey(records, hadJournal, sources) {
-  return crypto.createHash('sha256').update(JSON.stringify([2, hadJournal, records.map(row =>
-    [row?.id, row?.sourceId, sources?.has(row?.id) ? reviewSourceKey(row) : null])])).digest('hex');
+  return crypto.createHash('sha256').update(JSON.stringify([4, hadJournal, records.map(row =>
+    [row?.id, row?.sourceId, storedJudgment(row), sources?.has(row?.id) ? reviewSourceKey(row) : attachedAt(row)])])).digest('hex');
 }
 
 /**
@@ -104,7 +122,26 @@ function removedLink(row) {
   return row;
 }
 
+// 与检索、应用和清理共用一个入口。历史维护占位行可略过，坏行不能当成占位行。
+export function judgmentLogEntry(raw) {
+  if (PLACEHOLDER.test(String(raw?.why ?? '').trim())) return undefined;
+  if (raw?.keep === null) return null;
+  return removedLink(raw) ?? normalizeJudgment({ ...raw, at: raw?.at ?? '' });
+}
+
+export function isJudgmentAlias(id) {
+  return !!id && !/^(?:mem|tr|gs)_/.test(id);
+}
+
 /** 把一条原始判断归一化；无效返回 null。importance 允许 0（她认为不重要也是判断）。 */
+// 只保存附文中的消息总数和当时已存在的末次答复时点。不保存第二份正文。
+function replySpan(count, reply_at) {
+  if (!Number.isSafeInteger(count) || count < 2 || count > 1201 ||
+      typeof reply_at !== 'string' || reply_at.length !== 24 || !Number.isFinite(Date.parse(reply_at)) ||
+      new Date(reply_at).toISOString() !== reply_at) return;
+  return { count, reply_at };
+}
+
 export function normalizeJudgment(raw) {
   if (!raw || typeof raw !== 'object' || Object.hasOwn(raw, 'removed_conflict') || !['string', 'number'].includes(typeof raw.id)
     || (raw.keep != null && typeof raw.keep !== 'boolean')) return null;
@@ -157,6 +194,11 @@ export function normalizeJudgment(raw) {
         !/^mem_[A-Za-z0-9_.:-]{1,116}$/.test(out.id) || raw.id !== out.id ||
         !Number.isFinite(recorded) || new Date(recorded).toISOString() !== out.recorded_at) return null;
     out.recorded_source = raw.recorded_source;
+  }
+  if (Object.hasOwn(raw, 'source_span')) {
+    const span = replySpan(raw.source_span?.count, raw.source_span?.reply_at);
+    if (!span || Object.keys(raw.source_span).length !== 2 || !(out.recorded_source || out.reviewed_source)) return null;
+    out.source_span = span;
   }
   if (Object.hasOwn(raw, 'conflict_source')) {
     const ref = conflictSource(raw.conflict_source, out);
@@ -281,9 +323,9 @@ export function inspectJudgments(memoryDir, { confirmedOnly = false, history = f
       if (!line.trim()) continue;
       let raw;
       try { raw = JSON.parse(line); } catch { damaged(); continue; }
-      if (PLACEHOLDER.test(String(raw?.why ?? '').trim())) continue;
-      const j = removedLink(raw) ?? normalizeJudgment({ ...raw, at: raw?.at ?? '' });
-      if (!j || raw.keep === null) { damaged(); continue; }
+      const j = judgmentLogEntry(raw);
+      if (j === undefined) continue;
+      if (!j) { damaged(); continue; }
       if (expectedContent !== undefined && verifyTarget && j.id === verifyTarget && !j.removed_conflict
         && !preserveRecordedFields(j, raw)) { damaged(); continue; }
       const position = verify?.(j, raw, number, line, relevant);
@@ -297,7 +339,7 @@ export function inspectJudgments(memoryDir, { confirmedOnly = false, history = f
       }
       // 保留全局校验，跨目标重号仍算断链。其余人的历史不积存在回看结果里。
       if (references && onlyTarget) result.anyRow = true;
-      if (checkAlias && j.id === checkAlias && !/^(?:mem|tr|gs)_/.test(checkAlias)) result.aliasSeen = true;
+      if (checkAlias && j.id === checkAlias && isJudgmentAlias(checkAlias)) result.aliasSeen = true;
       if (onlyTarget && j.id !== verifyTarget) continue;
       if (j.removed_conflict) {
         result.latest.delete(j.id);
@@ -400,7 +442,7 @@ function judgmentProblem(value) {
     if (typeof text !== 'string' || !isWellFormed(text)) return name + '含无法保存的文字。';
     if (text.trim().length > max) return name + '过长。上限 ' + max + ' 个 UTF-16 单元，部分生僻字和表情占两个。';
   }
-  if (Object.hasOwn(value, 'reviewed_source') || Object.hasOwn(value, 'recorded_source')) return '不能自行提供原件摘要。';
+  if (Object.hasOwn(value, 'reviewed_source') || Object.hasOwn(value, 'recorded_source') || Object.hasOwn(value, 'source_span')) return '不能自行提供原件摘要。';
   if (Object.hasOwn(value, 'expected_review') && (Object.keys(value).some(k => !REVIEW_FIELDS.has(k))
     || typeof value.expected_review !== 'string'
     || !/^jr1\.[a-f0-9]{64}$/.test(value.expected_review) || typeof value.id !== 'string'
@@ -464,12 +506,12 @@ function scoreOf(value) {
  *   · trigger_type 不传时：没有前序 = initial_impression，有前序 = mismatch_reappraisal；
  *   · 她很看重的记忆（置顶 / 之前 ≥75 分）大幅改口又没写 mismatch_note、也不是 deep_reflection 时，
  *     **照写**（尊重她），只在 hints 里给一句轻提醒。
- * @param {{now?:number, card?:object, sovereigntyState?:object, ambiguousIds?:Set<string>, targetsCurrent?:Function, reviewFor?:Function, recordSources?:boolean, archiveRows?:Array}} [opts]
+ * @param {{now?:number, card?:object, sovereigntyState?:object, ambiguousIds?:Set<string>, targetsCurrent?:Function, reviewFor?:Function, recordSources?:boolean, archiveRows?:Array, protectSources?:boolean}} [opts]
  * @returns {{written:number, entries:object[], hints:string[], deferred?:number[], syncPending?:boolean, invalid?:{index:number, problem:string}}}
  */
 export function appendJudgmentsDetailed(memoryDir, verdicts, {
   now = Date.now(), card = null, sovereigntyState = null, ambiguousIds, targetsCurrent, reviewFor,
-  recordSources = false, archiveRows = null,
+  recordSources = false, archiveRows = null, protectSources = false,
 } = {}) {
   const input = Array.isArray(verdicts) ? verdicts : [verdicts];
   const invalid = invalidJudgmentInput(input);
@@ -492,13 +534,23 @@ export function appendJudgmentsDetailed(memoryDir, verdicts, {
   const entries = [];
   const hints = [];
   const deferred = [];
-  const sources = pin ? automaticSources(input, card.records, archiveRows, snapshot, gate, ambiguousIds) : null;
+  // 恢复到较早一张卡后，新一些的对话可能只在全档里。只用正式编号和同一份
+  // 已核档案。不能据旧来源号猜原件，也不让先前已有的绑定退回更早的一版。
+  const archived = new Map();
+  if (pin && protectSources) {
+    const wanted = new Set(input.map(v => v.id).filter(id => /^mem_/.test(id) && !target(id)));
+    if (wanted.size) for (const row of archiveRows) {
+      if (wanted.has(row?.id)) archived.set(row.id, row);
+    }
+  }
+  const sources = pin ? automaticSources(input, archived.size ? [...card.records, ...archived.values()] : card.records,
+    archiveRows, snapshot, gate, ambiguousIds) : null;
   for (const [index, verdict] of input.entries()) {
     if (!verdict || typeof verdict !== 'object') continue;
     const base = normalizeJudgment({ ...verdict, at: verdict.at ?? new Date(now).toISOString() });
     if (!base) continue;
     const record = target(base.id) ?? null;
-    // 暂缺原件时仍允许先记判断。已知编号或旧来源号不唯一则不留悬空判断，
+    // 底层兼容历史导入，工具写正式卡还要逐条核原件。已知编号或旧来源号不唯一则不留悬空判断，
     // 否则以后恰好只剩其中一条时，就会把这次的判断自动附给它。
     if (target.ambiguous(base.id) || ambiguousIds?.has(base.id) || ambiguousIds?.has(String(record?.id ?? '').trim())) {
       if (checking) return stale();
@@ -533,13 +585,37 @@ export function appendJudgmentsDetailed(memoryDir, verdicts, {
         entry.target_trace_id === entry.id && !hasConflictMark(entry) && !hasConflictMark(prev)) {
       entry.recorded_source = sources.get(entry.id);
     }
-    // 提醒（不拦）：她很看重的旧记忆被大幅改口，又没说清哪里不一样
+    if (protectSources) {
+      // 过期批次可能在她收起之后才抵达。已核过来处的记录也不能从旧号或损坏的档案
+      // 悄悄退回无来源判断，否则下一次续写就会把这次分数套给另一句话。
+      const bound = prev?.reviewed_source || prev?.recorded_source;
+      const cold = archived.get(entry.id);
+      const material = record ?? cold;
+      // 取到清单后可能改了初见、手动收录或敏感标记。凡已定位的正式卡都得留住
+      // 这一次的凭据，不能按平台、是否带逐句记录去猜一张卡以后会不会继续补写。
+      const needs = bound || storedJudgment(material) || /^mem_/.test(entry.id);
+      const lost = needs && !entry.reviewed_source && !entry.recorded_source;
+      if (lost || (cold && !sourceFits(cold, prev)) || !recordSources || state?.warnings?.length ||
+          !gate.isVisible(material ?? { id: base.id }, DEFAULT_VISIBILITY_CONTEXT)) {
+        if (checking) return stale();
+        deferred.push(index + 1);
+        continue;
+      }
+    }
+    if (entry.reviewed_source || entry.recorded_source) {
+      const material = record ?? archived.get(entry.id);
+      if (material?.source === 'qq-owner' && material.botReply) {
+        const span = replySpan(material.messageRefs?.length, material.botReplyAt);
+        if (span) entry.source_span = span;
+      }
+    }
+    // 提醒（不拦）：她很看重的旧记忆大幅改口，又没说清哪里不一样
     const before = prev ? prev.importance : scoreOf(record?.herImportance);
     const pinned = record?.pinned === true || isRecordProtectedFromEviction(record?.id ?? base.id, state);
     const core = pinned || (before !== null && before >= CORE_MEMORY_SCORE);
     const bigChange = before !== null && entry.importance !== null && Math.abs(entry.importance - before) >= BIG_CHANGE_DELTA;
     // 主权状态优先于旧卡缓存，隐藏记录不经提醒回显原文。
-    if (core && bigChange && !entry.mismatch_note && !entry.conflict_source && !prev?.conflict_source && entry.trigger_type !== 'deep_reflection'
+    if (core && bigChange && judgmentApplies(record, prev) && !entry.mismatch_note && !entry.conflict_source && !prev?.conflict_source && entry.trigger_type !== 'deep_reflection'
       && !state?.warnings?.length && record?.sensitive !== true
       && gate.isVisible(record ?? { id: base.id }, DEFAULT_VISIBILITY_CONTEXT)) {
       const what = short(String(record?.text ?? record?.title ?? base.id).replace(/\s+/g, ' '), 30);
@@ -589,12 +665,12 @@ function judgmentTargets(records) {
   }
   const target = (key) => {
     if (ids.has(key)) return ids.get(key);
-    if (/^(?:mem|tr|gs)_/.test(key)) return null;
+    if (!isJudgmentAlias(key)) return null;
     const row = sources.get(key);
     return row && ids.get(String(row.id).trim()) === row ? row : null;
   };
   target.ambiguous = key => ids.has(key) ? ids.get(key) === null
-    : !/^(?:mem|tr|gs)_/.test(key) && sources.has(key) && !target(key);
+    : isJudgmentAlias(key) && sources.has(key) && !target(key);
   return target;
 }
 
@@ -625,6 +701,12 @@ export function judgmentFields(judgment) {
   };
 }
 
+// 卡片是判断的副本。另一条新日志不能证明丢失的这条仍然成立。没有日志历史的老卡照旧。
+function storedJudgment(row) {
+  // 旧卡可能仅有分数或标签。只有明确写入过判断投影的卡，需要和本人的日志逐条对应。
+  return row?.judgedBy === 'her';
+}
+
 // 会话和主动检索对同一份原件给出相同的「待核」。这里只保存编号和别名，
 // 禁止把某次传入的卡片对象或正文留在跨次查询缓存中。全档只能直接认正式编号。
 export function judgmentReview(records, log, hadJournal) {
@@ -639,23 +721,42 @@ export function judgmentReview(records, log, hadJournal) {
     if (key) sources.set(id, key);
   }
   const differs = (id, row) => sources.has(id) && sources.get(id) !== reviewSourceKey(row);
-  const known = id => log.latest.has(id) || log.removedTargets.has(id);
-  const aliases = new Map();
+  const journal = new Set([...log.latest.keys(), ...log.removedTargets]);
+  const known = id => journal.has(id);
+  const aliases = new Map(), changed = new Set();
+  const missing = (id, row) => journal.size > 0 && !known(id) && !aliases.has(id) && storedJudgment(row);
   const target = judgmentTargets(records);
   for (const row of records) {
     if (!row?.id) continue;
     if (known(row.id)) {
-      if (target(row.id) !== row || differs(row.id, row)) blocked.add(row.id);
+      if (target(row.id) !== row || (!sources.has(row.id) && !judgmentApplies(row, log.latest.get(row.id)))) blocked.add(row.id);
+      else if (!unavailable && !blocked.has(row.id) && sources.has(row.id)) {
+        const key = reviewSourceKey(row);
+        if (sources.get(row.id) !== key) {
+          blocked.add(row.id);
+          // 只有两份可辨认的不同原件，才能再请她看。缺件、重号和断链不能冒充变化。
+          if (key) changed.add(row.id);
+        }
+      }
       continue;
     }
     const key = String(row.sourceId ?? '').trim();
-    if (!key || !known(key) || /^(?:mem|tr|gs)_/.test(key)) continue;
-    if (target(key) === row && !blocked.has(key)) aliases.set(row.id, key);
+    if (!isJudgmentAlias(key) || !known(key)) {
+      if (missing(row.id, row)) blocked.add(row.id);
+      continue;
+    }
+    if (target(key) === row && !blocked.has(key) && !sources.has(key) && judgmentApplies(row, log.latest.get(key))) aliases.set(row.id, key);
     else blocked.add(row.id);
   }
-  return { unavailable, aliases, sources,
-    withheld: (id, row) => unavailable || blocked.has(id) || (!!row && differs(id, row)) };
+  return { unavailable, aliases, sources, changed,
+    withheld: (id, row) => unavailable || blocked.has(id) || (!!row && (differs(id, row) || missing(id, row))) };
 }
+
+// 只标记当次投影生成的新对象。卡片原文不能指定状态，写盘和下一次查询也不继承。
+const reviewHolds = new WeakMap();
+const paused = new WeakSet();
+export const judgmentHold = row => reviewHolds.get(row);
+export const judgmentOffersPaused = card => paused.has(card);
 
 export function withoutJudgment(row) {
   return { ...row, herImportance: null, herNote: '', herKeep: false, herTags: [], judgedAt: '', judgedBy: '' };
@@ -666,6 +767,29 @@ export function promptJudgmentCard(card, memoryDir, options) {
   return promptJudgmentProjection(card, memoryDir, options).card;
 }
 
+// 供可读页面使用。展示故障不影响原卡的保全和容量判断，也不能把原卡上
+// 上次保存的分数当成最新结论。同号分岔时只撤下这一条的批注。
+export function displayJudgmentCard(card, memoryDir, ambiguousIds) {
+  let visible;
+  try {
+    visible = promptJudgmentCard(card, memoryDir, { hadJournal: hadJudgmentJournal(memoryDir) });
+  } catch {
+    visible = null;
+  }
+  if (visible && !ambiguousIds?.size) return visible;
+  const records = (visible ?? card).records.map(row => {
+    if (visible && !ambiguousIds.has(row.id)) return row;
+    const held = withoutJudgment(row);
+    reviewHolds.set(held, 'unknown');
+    return held;
+  });
+  const result = { ...card, records };
+  const state = cardSovereignty(card);
+  if (state) attachSovereignty(result, state);
+  if (!visible || judgmentOffersPaused(visible)) paused.add(result);
+  return result;
+}
+
 export function promptJudgmentProjection(card, memoryDir, { hadJournal = false } = {}) {
   const raw = card.records;
   const log = inspectJudgments(memoryDir, { confirmedOnly: true, verifyRows: raw });
@@ -673,26 +797,43 @@ export function promptJudgmentProjection(card, memoryDir, { hadJournal = false }
   if (!log.stamp && !hadJournal) return { card };
   const review = judgmentReview(raw, log, hadJournal);
   const records = raw.map(row => {
-    if (review.withheld(row.id)) return withoutJudgment(row);
+    if (review.withheld(row.id)) {
+      const held = withoutJudgment(row);
+      reviewHolds.set(held, review.changed.has(row.id) ? 'changed' : 'unknown');
+      return held;
+    }
     const current = log.latest.get(review.aliases.get(row.id) ?? row.id);
     return current ? { ...row, ...judgmentFields(current) } : row;
   });
   const view = { ...card, records };
   const state = cardSovereignty(card);
   if (state) attachSovereignty(view, state);
+  if (review.unavailable) paused.add(view);
   return { card: view, sources: review.sources };
 }
 
-/** 仅给工具查询使用。传入的原卡仍属于缓存，不把这一次合并留下来。 */
-export function currentJudgmentCard(card, memoryDir, now = Date.now()) {
+/** 工具查询与自动整理用同一份可复核视图。原卡仍属于缓存，不把这一次合并留下来。 */
+export function currentJudgmentCard(card, memoryDir) {
   if (!Array.isArray(card?.records)) return null;
   const view = { ...card, records: card.records.map((record) => ({
     ...record, ...(Array.isArray(record.herTags) ? { herTags: [...record.herTags] } : {}),
   })) };
   const state = cardSovereignty(card);
   if (state) attachSovereignty(view, state);
-  applyJudgments(view, confirmedJudgments(memoryDir), now);
-  return view;
+  const current = promptJudgmentCard(view, memoryDir, { hadJournal: hadJudgmentJournal(memoryDir) });
+  for (const [i, row] of current.records.entries()) {
+    if (judgmentHold(row) !== 'unknown') continue;
+    const original = view.records[i];
+    // 老卡根本没有的判断字段仍缺省。即使书中有同号旧别名，也不能编出一次认领。
+    if (!['herImportance', 'herNote', 'herKeep', 'herTags', 'judgedAt', 'judgedBy'].some(k => Object.hasOwn(original, k))) {
+      reviewHolds.set(original, 'unknown');
+      current.records[i] = original;
+    } else if (judgmentOffersPaused(current) && original.herKeep === true) {
+      // 缺口处仍保留旧卡保全信号，不据此派发或作答。
+      row.herKeep = true;
+    }
+  }
+  return current;
 }
 
 /**
@@ -723,9 +864,12 @@ export function hasHerJudgment(record) {
 }
 
 /** 她已经认领了多少条。 */
-export function judgedCount(card) {
+export function judgedCount(card, { sovereigntyState = cardSovereignty(card), ambiguousIds } = {}) {
   const records = Array.isArray(card?.records) ? card.records : [];
-  return records.filter(hasHerJudgment).length;
+  if (sovereigntyState?.warnings?.length || judgmentOffersPaused(card)) return 0;
+  const gate = createVisibilityGate(sovereigntyState ?? undefined);
+  return records.filter(row => hasHerJudgment(row) && !ambiguousIds?.has(row.id) &&
+    !judgmentHold(row) && gate.isVisible(row, DEFAULT_VISIBILITY_CONTEXT)).length;
 }
 
 // 进度和实际能递出的候选用同一口径，隐藏、敏感、其他会话的条目不制造假积压。
@@ -782,7 +926,7 @@ function eligiblePending(card, { conversationKey = '', memoryDir = '', sovereign
   const records = Array.isArray(card?.records) ? card.records : [];
   // 2026-12-06（G10 读路径盘点）：她收起的记忆不再被递给她「认领」；优先用传入的状态，其次按目录现读，最后才用卡的快照。
   const state = sovereigntyState ?? (memoryDir ? loadSovereigntyForMemoryDir(memoryDir) : cardSovereignty(card));
-  if (state?.warnings?.length) return [];
+  if (judgmentOffersPaused(card) || state?.warnings?.length) return [];
   const gate = createVisibilityGate(state ?? undefined);
   const key = String(conversationKey ?? '').trim();
   const isPrivateKey = key.startsWith('private:');
@@ -790,7 +934,7 @@ function eligiblePending(card, { conversationKey = '', memoryDir = '', sovereign
   return records.filter((record) => {
     const id = pendingId(record);
     if (!id || ambiguousIds?.has(id) || target(id) !== record || isCollectedMemory(record)) return false;
-    if (hasHerJudgment(record)) return false;
+    if (judgmentHold(record) === 'unknown' || hasHerJudgment(record)) return false;
     if (record.firstMet === true || record.manual === true) return false;
     if (record.sensitive === true) return false;
     if (!gate.isVisible(record, DEFAULT_VISIBILITY_CONTEXT)) return false;
@@ -860,7 +1004,8 @@ export function pendingLine(record, { withReply = true } = {}) {
   const origin = collected ? '合并摘录' : record.text == null ? '卡片标题' : memoryOrigin(record, sent);
   const bodyClipped = !!record.original_text_hash || (ownerCard ? refs.slice(0, 1) : refs).some(r => r?.truncated || r?.original_text_hash);
   const text = pendingExcerpt(record.text ?? record.title, 90, bodyClipped);
-  const notice = multiLineSpeech(record, withReply) ? PASSAGE_NOTE : '';
+  const notice = (judgmentHold(record) === 'changed' ? '〔原件有变，判断待核〕' : '')
+    + (multiLineSpeech(record, withReply) ? PASSAGE_NOTE : '');
   let line = '- id:' + id + ' · ' + when + ' · ' + origin + ' ' + notice + text;
   if (withReply && !collected && !record.isSelf && record.botReply) {
     const order = ownerCard && !qqReplyOrderUnknown(record) ? '随后入箱' : '次序待核';

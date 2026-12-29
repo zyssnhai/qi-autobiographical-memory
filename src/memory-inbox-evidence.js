@@ -8,8 +8,8 @@ import path from 'node:path';
 import { hash } from 'node:crypto';
 import { accountKey, accountScopeOf } from './qq-account-scope.js';
 import { dialogueReceipts, readInboxJournal, receiptAttribution, receiptRefs, recordedReceipt } from './memory-inbox.js';
-import { inboxAuthor, rawOnlyMessage, registeredFieldsForLayer, tapePrivacyDomainOf,
-  validStoredReplies } from './memory-tape-fields.js';
+import { eligibleInboxText as eligible, inboxMediaLabel as mediaLabel, inboxMessageNumber as messageNumber,
+  validInboxAccount as validAccount, validStoredReplies } from './memory-tape-fields.js';
 import { createVisibilityGate, DEFAULT_VISIBILITY_CONTEXT, loadSovereigntyForMemoryDir,
   receiptVersion, referencedBubbles, visibilityStateCurrent } from './memory-sovereignty.js';
 import { computeTextHash, readVersionedFile, OWNER_REPLY_MS, traceTurnLayout } from './memory-trace.js';
@@ -19,36 +19,9 @@ import { speechPlan, contextRadius } from './autobiography/recall.mjs';
 import { meaningFilter } from './autobiography/meaning.mjs';
 import { windowReader } from './autobiography/shared.mjs';
 import { sliceHead } from './safe-text.js';
-import { SECRET_TOKEN_RE, SENSITIVE_RE } from './sensitive.js';
 
-const fields = registeredFieldsForLayer('inbox');
-const secret = new RegExp(SECRET_TOKEN_RE.source);
-const validAccount = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-const messageNumber = value => (typeof value === 'string' || Number.isSafeInteger(value)) &&
-  /^-?[1-9]\d{0,15}$/.test(String(value)) && Number.isSafeInteger(Number(value)) ? String(value) : '';
 const failure = (code, error, hint) => ({ ok: false, code, error, hint });
 const changed = () => failure('INBOX_CHANGED', '收件或权限已变，未交出原句。', '请重新核对会话并从头查。');
-
-function complete(text) {
-  if (typeof text !== 'string' || !text.trim() || text.length > 4000 || !text.isWellFormed() ||
-      text.includes('\ufffd') || SENSITIVE_RE.test(text) || secret.test(text)) return false;
-  // 旧写者有时只留下省略号。保守放弃长尾不明、含脱敏占位或媒体代称的收件。
-  if (/[【\[]\s*(?:引用|回复|节选|CQ:reply)|^\s*>/imu.test(text)) return false;
-  return !/^\s*\/|\*{3}|\[[^\]\n]{0,20}已隐藏\]|（链接已省略）|\[(?:图片|表情|转发消息|拍一拍|媒体|语音|动画表情|商城表情|视频|文件)[^\]\n]{0,40}\]/u.test(text) &&
-    !(text.length >= 100 && text.trimEnd().endsWith('…'));
-}
-
-function eligible(row, peer, account, originalAccount, senderOf) {
-  if (row.platform !== 'qq' || (row.kind !== undefined && row.kind !== 'private') ||
-      (row.private !== undefined && row.private !== true) || row.groupName || row.media !== undefined ||
-      (row.eventKind !== undefined && row.eventKind !== 'message') || row.original_text_hash !== undefined ||
-      Object.keys(row).some(k => !fields.has(k)) || rawOnlyMessage(row) ||
-      tapePrivacyDomainOf(row) !== 'shared_with_owner' || !complete(row.text)) return false;
-  if (row.qqScope === undefined ? account !== originalAccount : row.qqScope !== account) return false;
-  const sender = senderOf(row.senderId);
-  if (!sender || typeof row.isSelf !== 'boolean' || row.isOwner !== !row.isSelf) return false;
-  return inboxAuthor(row) === 'self' ? sender === account : String(row.senderId) === peer;
-}
 
 // 主权门已保护消息号和核实过的旧指针。仅记下整段编号的历史决定还须往回核对
 // 该段的收件指针和无号气泡。不能因相邻一句被撤回就将余下每句也宣布撤回。
@@ -177,8 +150,11 @@ function selectRows(q, key, account, pageEnd) {
   const parts = q.parts ?? [q];
   if (!parts.every(p => ['find', 'calendar', 'timeline', 'revisit', 'explore', 'meaning', 'statements', 'weigh'].includes(p.mode))) return null;
   const lexical = p => p.mode === 'revisit' || p.mode === 'explore';
-  const wide = parts.some(p => lexical(p) && !p.from && !p.to && !p.speaker && p.kind !== 'judgment');
-  if (wide && (!Number.isSafeInteger(pageEnd) || pageEnd < 1)) return null;
+  // A speaker or a date range can still cover most of a large archive.
+  // Gate each row before scoring; a filtered-out neighbor is never a witness.
+  const paged = Number.isSafeInteger(pageEnd) && pageEnd > 0;
+  const wide = parts.some(p => lexical(p) && p.kind !== 'judgment' && (paged || (!p.from && !p.to && !p.speaker)));
+  if (wide && !paged) return null;
   const counts = q.mode === 'calendar' && q.unit !== 'entry';
   const literal = q.mode === 'find' && Number.isSafeInteger(pageEnd) && pageEnd > 0
     ? { take: pageEnd, all: (1 << q.cues.length) - 1,
@@ -253,7 +229,9 @@ function selectRows(q, key, account, pageEnd) {
     for (let i = 0; i < parts.length; i++) {
       if (parts[i].mode === 'revisit') neighbors.push(1 << i);
     }
-    return { neighbors, repeat: () => measured.canRepeat(pageEnd) && { take: pageEnd, explore: q.mode === 'explore' },
+    const dense = q.mode === 'revisit' && !q.across && !q.parts && !q.speaker && !q.from && !q.to;
+    return { neighbors, dense, repeat: () => measured.canRepeat(pageEnd) &&
+      { take: pageEnd, explore: q.mode === 'explore' },
       check(row, item) {
         item.mask = item.hits = 0;
         for (let i = 0; i < parts.length; i++) {
@@ -284,7 +262,7 @@ function selectRows(q, key, account, pageEnd) {
         return stats;
       } };
   }
-  return { counts, literal, bounded: ['meaning', 'statements', 'weigh'].includes(q.mode),
+  return { counts, literal, bounded: q.beforeBelief === true || ['meaning', 'statements', 'weigh'].includes(q.mode),
     test: (row, t, event) => queries.some(f => f(row, t, event)) };
 }
 
@@ -346,6 +324,61 @@ function includeNeighbors(rows, claims, bit) {
   }
 }
 
+// A dense series may span hours. A direct hit is dominated if K later
+// lines match its exact scoring signature, including its entire local
+// neighborhood. Require five consecutive eligible hits, no ties, short
+// gaps and every reply at the center within two places. The links byte
+// also preserves episode barriers, including a barrier on the hit itself.
+function limitDense(rows, claims, take, breaks) {
+  const n = rows.length;
+  const links = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const row = rows[i];
+    if (!row.mask) return;
+    if (breaks.has(row)) links[i] |= 32;
+    row.order = i;
+    for (const id of row.replies) {
+      const k = claims.get(id).order, d = i - k;
+      if (row.replies.length !== 1 || d > 2) {
+        links[i] |= 16;
+        links[k] |= 16;
+      } else {
+        links[i] |= d;
+        links[k] |= d << 2;
+      }
+    }
+  }
+  const surplus = new Uint8Array(n);
+  const seen = new Map();
+  for (let i = n - 4; i >= 3; i--) {
+    if (links[i] & 16) continue;
+    const a = rows[i - 2], b = rows[i - 1], c = rows[i], d = rows[i + 1], e = rows[i + 2];
+    if (!(a.shape && b.shape && c.shape && d.shape && e.shape)) continue;
+    if (c.recordedAt - a.recordedAt > neighborWindowMs || e.recordedAt - c.recordedAt > neighborWindowMs) continue;
+    if (rows[i - 3].recordedAt === a.recordedAt || a.recordedAt === b.recordedAt ||
+        b.recordedAt === c.recordedAt || c.recordedAt === d.recordedAt ||
+        d.recordedAt === e.recordedAt || e.recordedAt === rows[i + 3].recordedAt) continue;
+    const flags = links[i] | ((links[i - 2] & 32) << 1) | ((links[i - 1] & 32) << 2) |
+      ((links[i + 1] & 32) << 3) | ((links[i + 2] & 32) << 4);
+    const key = String.fromCharCode(a.shape.id, b.shape.id, c.shape.id, d.shape.id, e.shape.id, flags);
+    const count = seen.get(key) || 0;
+    if (count >= take) surplus[i] = 1;
+    else if (count || seen.size < 16384) seen.set(key, count + 1);
+  }
+  // Keep both neighbors on both sides of every contender. Every edge
+  // into a removed row must have BOTH endpoints dominated. Some rows
+  // return as ancestors: mark them as context too. A context row still
+  // lends its original words but its own shortened window must not rank.
+  let changed = false;
+  for (let i = 3; i < n - 3; i++) {
+    if (surplus[i] && surplus[i - 2] && surplus[i - 1] && surplus[i + 1] && surplus[i + 2]) {
+      rows[i].selected = false;
+      changed = true;
+    }
+  }
+  if (changed) return surplus;
+}
+
 // Certify that K newer matches have the exact same score before
 // omitting a hit from this page. All lines, including unselected ones,
 // have already passed the current rights, duplicate and ancestry checks.
@@ -403,7 +436,7 @@ function limitRepeated(rows, claims, { take, explore }) {
 // marks ALL ancestors of the selected entries. Hydrate just these nodes,
 // once per month, from the original lines or the byte-verified stream.
 // Nothing from this second pass is returned until the final rights check.
-function materialize(rows, claims, key, account, plan) {
+function materialize(rows, claims, key, account, plan, breaks) {
   // One extra row on either side witnesses an ambiguous time at the
   // boundary. A gap in the full chronology cannot bring a more distant
   // row back into this segment. Ancestors are still loaded for validation.
@@ -436,7 +469,15 @@ function materialize(rows, claims, key, account, plan) {
   if (plan.literal || plan.checked) limitLiteral(rows, claims, plan);
   if (plan.neighbors) for (const bit of plan.neighbors) includeNeighbors(rows, claims, bit);
   const repeated = plan.repeat?.();
-  if (repeated) limitRepeated(rows, claims, repeated);
+  let surplus;
+  if (repeated) {
+    if (plan.dense && !plan.letter && breaks && rows.length >= 1024)
+      surplus = limitDense(rows, claims, repeated.take, breaks);
+    if (!surplus) {
+      if (plan.dense && breaks) for (const row of rows) if (breaks.has(row)) row.shape = undefined;
+      limitRepeated(rows, claims, repeated);
+    }
+  }
   for (let i = rows.length - 1; i >= 0; i--) {
     const node = rows[i];
     if (node.selected) for (const ref of node.replies) claims.get(ref).selected = true;
@@ -464,7 +505,7 @@ function materialize(rows, claims, key, account, plan) {
   if (repeated) plan.omitted = rows.reduce((n, item) => n + (!item.selected && item.hits ? 1 : 0), 0);
   if (plan.summarize) plan.background = plan.summarize(rows);
   for (const [stream, batch] of groups) {
-    const values = stream.values ?? stream.loadEvents();
+    const values = stream.values ?? (stream.reload ? stream.reload(batch.map(node => node.pos)) : stream.loadEvents());
     for (const node of batch) {
       const row = entryAt(values, node.pos);
       node.full = evidence(row, key, account);
@@ -474,6 +515,7 @@ function materialize(rows, claims, key, account, plan) {
   const result = [];
   for (const node of rows) if (node.selected) {
     const { replies, full } = node;
+    if (surplus?.[node.order]) (plan.background[0].contextOnly ??= new Set()).add(full.id);
     if (replies.length === 1) full.replyTo = claims.get(replies[0]).full.id;
     else if (replies.length) full.quotes = replies.map(n => claims.get(n).full.id);
     result.push(full);
@@ -570,10 +612,68 @@ function selectLetterWindow(rows, claims, key, account, breaks, plan) {
   Object.assign(plan, next);
 }
 
+// 单次、全史查证。只为定长掩码的查询和年历压紧暂存行。块不留原文，
+// 也不持有已解码的行。仍按原流和行号取回选中证据，原号与回复不转数字。
+function searchBlock(stream, start, size, none) {
+  const length = Math.min(size - start, 1024);
+  return {
+    stream, start, none, ids: new Array(length), replies: null,
+    recorded: new Float64Array(length), occurred: new Float64Array(length),
+    masks: new Int32Array(length), flags: new Uint8Array(length),
+  };
+}
+
+const selectedBit = 1, selfBit = 2, legacyBit = 4, quotedBit = 8;
+
+class SearchRow {
+  constructor(block, i) {
+    this.block = block;
+    this.i = i;
+  }
+  get pos() { return this.block.start + this.i; }
+  get stream() { return this.block.stream; }
+  get id() { return this.block.ids[this.i]; }
+  get replies() { return this.block.replies?.[this.i] ?? this.block.none; }
+  get recordedAt() { return this.block.recorded[this.i]; }
+  // platformTime 只接受严格为正的秒数。0 表示无可信的平台时刻。
+  get occurredAt() { return this.block.occurred[this.i] || null; }
+  get mask() { return this.block.masks[this.i]; }
+  set mask(value) { this.block.masks[this.i] = value; }
+  get speaker() { return this.block.flags[this.i] & selfBit ? 'self' : 'other'; }
+  get legacyScope() { return !!(this.block.flags[this.i] & legacyBit); }
+  get quoteSelf() { return !!(this.block.flags[this.i] & quotedBit); }
+  get selected() { return !!(this.block.flags[this.i] & selectedBit); }
+  set selected(value) {
+    if (value) this.block.flags[this.i] |= selectedBit;
+    else this.block.flags[this.i] &= ~selectedBit;
+  }
+}
+
+// A wide query needs sizes even for words that do not match. Only
+// allocate postings and shape columns in blocks that use them.
+class WordRow extends SearchRow {
+  constructor(block, i) {
+    super(block, i);
+    this.hits = this.size = 0;
+  }
+  get daySize() { return this.block.days?.[this.i] ?? 0; }
+  set daySize(value) {
+    if (value || this.block.days) (this.block.days ??= [])[this.i] = value;
+  }
+  get shape() { return this.block.shapes?.[this.i]; }
+  set shape(value) { (this.block.shapes ??= [])[this.i] = value; }
+  get order() { return this.block.orders?.[this.i]; }
+  set order(value) { (this.block.orders ??= [])[this.i] = value; }
+  get begin() { return this.block.starts?.[this.i]; }
+  set begin(value) { (this.block.starts ??= [])[this.i] = value; }
+  get end() { return this.block.ends?.[this.i]; }
+  set end(value) { (this.block.ends ??= [])[this.i] = value; }
+}
+
 function collectRows(dir, key, account, originalAccount, gate, through, plan, nearby) {
   const peer = key.slice(8);
   const protectedRow = protectedSources(dir, gate, key, account);
-  const { streams } = readInboxJournal({ dir, inbox: path.join(dir, 'memory-inbox.jsonl') }, { heads: false, portable: true, evidenceOnly: true });
+  const { streams } = readInboxJournal({ dir, inbox: path.join(dir, 'memory-inbox.jsonl') }, { heads: false, portable: true, evidenceOnly: true, sequential: true });
   // A judgment-only lookup still validates every monthly file, including its
   // calendar and content stamp. No message can be an ancestor of a note here.
   if (through === null) {
@@ -590,10 +690,13 @@ function collectRows(dir, key, account, originalAccount, gate, through, plan, ne
     return key;
   };
   const claims = new Map(), candidates = [], unnamed = new Map();
+  // 仅供已选旧段核实缺口位置。候选必须命中本段凭据，不进入原话池、回复关系或复核码。
+  const omitted = plan?.legacyMedia ? [] : null;
   // Most meaning scans retain only a tiny fraction of the archive. Put
   // claim information on the same short-lived node as its word mask so
   // there is no second object to allocate and sort for every utterance.
-  const compact = !!(plan?.early || plan?.meaningScan);
+  const packed = !!(plan?.literal || plan?.checked || plan?.neighbors || (plan?.counts && !plan.dependencies));
+  const compact = packed || !!(plan?.early || plan?.meaningScan);
   const breaks = nearby ? new WeakSet() : null;
   // A bounded working set of short lines avoids a second full decode.
   // Larger lines are revisited by byte-checked stream and position.
@@ -602,10 +705,12 @@ function collectRows(dir, key, account, originalAccount, gate, through, plan, ne
   for (const stream of streams) {
     // Closed months are already parsed to check dates and tape fields.
     // Overlapping active files keep exact original lines for rotation dedup.
-    const values = stream.values ?? stream.loadEvents();
+    const dated = stream.dated?.();
+    const values = dated?.values ?? stream.values ?? stream.loadEvents();
+    let block;
     for (let pos = 0; pos < values.length; pos++) {
       const row = entryAt(values, pos);
-      if (row.conversationKey !== key || (validAccount(row.qqScope) && row.qqScope !== account)) continue;
+      if (row.conversationKey !== key || (row.qqScope !== account && validAccount(row.qqScope))) continue;
       const reserved = plan?.dependencies?.reserve(row, stream, pos);
       const id = messageNumber(row.messageId);
       // 另一行带同号但字段损坏、撤回、截断或被屏蔽，也不准将本行当作唯一来源。
@@ -616,7 +721,8 @@ function collectRows(dir, key, account, originalAccount, gate, through, plan, ne
       // Count aliases even after the cutoff. An ambiguous or withdrawn source
       // cannot become unique by asking about an earlier time. The timestamp was
       // validated by the journal. Replies may refer only to earlier messages.
-      if (through !== Infinity && Date.parse(row.at) > through) continue;
+      const stamp = dated ? dated.times[pos] : Date.parse(row.at);
+      if (through !== Infinity && stamp > through) continue;
       // Rotation overlap has already been accounted for by the journal. Two
       // remaining unnumbered copies cannot be told apart by a stable receipt.
       // Count them before filtering metadata, including a damaged second copy.
@@ -626,20 +732,40 @@ function collectRows(dir, key, account, originalAccount, gate, through, plan, ne
         occurrence = hash('sha256', JSON.stringify([Date.parse(row.at), String(row.senderId), row.text.trim()]));
         unnamed.set(occurrence, (unnamed.get(occurrence) ?? 0) + 1);
       }
-      if ((!id && row.messageId !== undefined) || !eligible(row, peer, account, originalAccount, senderOf) ||
+      const gap = omitted && occurrence && row.qqScope === undefined && row.messageId === undefined &&
+        row.text.length <= 600 && mediaLabel.test(row.text) && receiptRefs(row).some(ref => plan.legacyMedia.has(ref));
+      if ((!id && row.messageId !== undefined) || !eligible(row, peer, account, originalAccount, senderOf, gap) ||
           !gate.isVisible(row, DEFAULT_VISIBILITY_CONTEXT) || protectedRow(row, id)) continue;
       if (!validStoredReplies(row) || row.replyIncomplete) continue;
       const replies = row.replyToMessageIds ?? (row.replyToMessageId === undefined ? none : [row.replyToMessageId]);
       if ((row.quoteSelf !== undefined && typeof row.quoteSelf !== 'boolean') || (row.quoteSelf && !replies.length)) continue;
+      if (gap) {
+        if (!replies.length && plan.test(row, Date.parse(row.at), platformTime(row, Date.parse(row.at)))) {
+          omitted.push({ occurrence, row });
+        }
+        continue;
+      }
       let item;
       if (!plan) item = evidence(row, key, account);
       else {
-        const recordedAt = Date.parse(row.at), occurredAt = platformTime(row, recordedAt);
+        const recordedAt = stamp, occurredAt = platformTime(row, recordedAt);
         const mask = plan.literal ? plan.literal.mask(row.text) : plan.early?.measure(row.text);
         // A receipt origin can have zero of the terms it asks about.
         const selected = !plan.check && (!plan.literal || mask !== 0) && plan.test(row, recordedAt, occurredAt);
         const speaker = row.isSelf ? 'self' : 'other', legacyScope = row.qqScope === undefined;
-        item = compact ?
+        if (packed) {
+          if (!block || pos - block.start >= block.ids.length) block = searchBlock(stream, pos, values.length, none);
+          const i = pos - block.start;
+          block.ids[i] = id;
+          block.recorded[i] = recordedAt;
+          if (occurredAt !== null) block.occurred[i] = occurredAt;
+          if (mask) block.masks[i] = mask;
+          block.flags[i] = (selected ? selectedBit : 0) | (row.isSelf ? selfBit : 0) |
+            (legacyScope ? legacyBit : 0) | (row.quoteSelf ? quotedBit : 0);
+          if (replies.length) (block.replies ??= [])[i] = replies;
+          item = plan.neighbors ? new WordRow(block, i) : new SearchRow(block, i);
+          if (occurrence) item.occurrence = occurrence;
+        } else item = compact ?
           { recordedAt, occurredAt, speaker, legacyScope, selected, stream, pos, replies, full: null, mask,
             units: row.text.length, id, quoteSelf: row.quoteSelf, occurrence } :
           plan.counts ? { recordedAt, occurredAt, speaker, legacyScope, selected } :
@@ -658,17 +784,21 @@ function collectRows(dir, key, account, originalAccount, gate, through, plan, ne
         if (item.legacyScope || row.qqSend?.replayed ||
             (row.platformTimeSec !== undefined && (!platformTime(row, stamp) || stamp - row.platformTimeSec * 1000 > neighborWindowMs))) {
           breaks.add(item);
-          if (item.shape) item.shape = undefined;
+          if (item.shape && !plan?.dense) item.shape = undefined;
         }
       }
       candidates.push(compact ? item : { item, id, replies, quoteSelf: row.quoteSelf, occurrence, month: stream.month });
     }
   }
+  // 在读完全部来源后才可判唯一。只回核私有调用处，不把代称认作一条可引用的证据。
+  if (omitted) for (const { occurrence, row } of omitted) {
+    if (unnamed.get(occurrence) === 1) plan.link(row, null);
+  }
   // 现版桥接只存发言正文，引用编号单列。旧件可能混入节选。若任何一环缺失、撤回、
   // 无法核定先后或越域，连引用它的这份材料也不交出。多引不能缩成某一条。
   // One map can serve both phases. A unique earlier line becomes its own
   // lookup target only after it and all its dependencies have passed.
-  const rows = [];
+  let approved = 0;
   // A live row has the reader's local month. At an exact tie a portable
   // archive can belong to either adjacent month. Keep the old journal order.
   // Extra live copies of an archived line never survive the uniqueness check.
@@ -701,18 +831,24 @@ function collectRows(dir, key, account, originalAccount, gate, through, plan, ne
     }
     if (item.reserved) plan.dependencies.release(item.reserved, id);
     if (id && !item.legacyScope) claims.set(id, item);
-    if (!plan?.counts || item.selected) rows.push(item);
+    if (!plan?.counts || item.selected) candidates[approved++] = item;
   }
+  const rows = candidates;
+  rows.length = approved;
   if (plan?.letter) {
-    candidates.length = 0;
     selectLetterWindow(rows, claims, key, account, breaks, plan);
     if (plan.overBudget) return [];
   }
-  if (plan?.counts) return rows.map(item => ({
-    speaker: item.speaker, recordedAt: new Date(item.recordedAt).toISOString(),
-    occurredAt: item.occurredAt === null ? null : new Date(item.occurredAt).toISOString(),
-  }));
-  const result = plan ? materialize(rows, claims, key, account, plan) : rows;
+  if (plan?.counts) {
+    claims.clear();
+    for (let i = 0; i < rows.length; i++) {
+      const { speaker, recordedAt, occurredAt } = rows[i];
+      rows[i] = { speaker, recordedAt: new Date(recordedAt).toISOString(),
+        occurredAt: occurredAt === null ? null : new Date(occurredAt).toISOString() };
+    }
+    return rows;
+  }
+  const result = plan ? materialize(rows, claims, key, account, plan, breaks) : rows;
   if (breaks) markEpisodes(rows, breaks, !!plan);
   return result;
 }
@@ -876,8 +1012,9 @@ function matchCards(cards) {
 // rows. The caller never supplies a path, a lookup predicate or a raw row
 // through the tool query.
 const traceLookup = Symbol('traceLookup');
+const legacyMedia = Symbol('legacyMedia');
 
-export function readDialogueEvidence(source, record) {
+export function readDialogueEvidence(source, record, skipMedia = false) {
   const { memoryDir, key, account, originalAccount, sovereigntyState } = source;
   const p = record?.payload, refs = record?.evidence_refs;
   if (!sovereigntyState || !account || account !== originalAccount || !p || record.epistemic_degraded ||
@@ -902,15 +1039,23 @@ export function readDialogueEvidence(source, record) {
     }
   };
   const from = turns[0].at, to = turns.at(-1).at;
-  const inbox = readInboxEvidence({ ...source, [traceLookup]: capture }, Infinity,
+  // 整段必须已由原收件逐一复原。仅原账号、未记账号与消息号的旧段可单独略去媒体所在的整条。
+  const gaps = skipMedia && prior && p.qq_scope === undefined && turns.every(t => t.message_id === undefined);
+  const inbox = readInboxEvidence({ ...source, [traceLookup]: capture, [legacyMedia]: gaps ? wanted : null }, Infinity,
     { mode: 'timeline', clock: 'recorded', from, to });
   if (!inbox.ok || !visibilityStateCurrent(sovereigntyState, memoryDir)) return;
-  const entries = [];
+  const entries = [], skipped = [];
   for (const [i, turn] of turns.entries()) {
     const hit = hits.get(refs[i]);
     if (!hit || turn.ref !== refs[i] || turn.reply_incomplete || typeof turn.is_self !== 'boolean') return;
     const { row, full } = hit;
     const body = row.text.trim();
+    if (full === null) {
+      if (!gaps || row.at !== turn.at || row.isSelf !== turn.is_self || body !== turn.text ||
+          turn.text_hash || !mediaLabel.test(body)) return;
+      skipped.push(i + 1);
+      continue;
+    }
     if (row.qqScope !== p.qq_scope || row.conversationKey !== key || turn.at !== full.recordedAt ||
         turn.is_self !== row.isSelf || (turn.is_self ? 'self' : 'other') !== full.speaker ||
         turn.message_id !== (messageNumber(row.messageId) || undefined) ||
@@ -919,11 +1064,13 @@ export function readDialogueEvidence(source, record) {
         JSON.stringify(turn.reply_to_message_ids) !== JSON.stringify(row.replyToMessageIds)) return;
     entries.push({ id: full.id, recordedAt: turn.at, speaker: turn.is_self ? 'self' : 'other', text: full.text });
   }
-  return { rows: inbox.rows, turns: entries, prior, unscoped: p.qq_scope === undefined };
+  if (!entries.length) return;
+  return { rows: inbox.rows, turns: entries, prior, unscoped: p.qq_scope === undefined,
+    ...(skipped.length && { skipped, total: turns.length }) };
 }
 
 export function readInboxEvidence({ memoryDir: dir, key, account, originalAccount, sovereigntyState, letter, cards, wantedNumbers,
-  [traceLookup]: capture } = {},
+  [traceLookup]: capture, [legacyMedia]: gaps } = {},
   through = Infinity, query, pageEnd) {
   if (through !== null && through !== Infinity && !Number.isSafeInteger(through)) return changed();
   const peer = typeof key === 'string' && /^private:[1-9]\d{0,15}$/.test(key) && accountKey(key.slice(8));
@@ -952,6 +1099,7 @@ export function readInboxEvidence({ memoryDir: dir, key, account, originalAccoun
     if (capture) {
       if (!plan || query?.mode !== 'timeline' || plan.link || wantedNumbers) throw new Error('无法核原段');
       plan.link = capture;
+      if (gaps) plan.legacyMedia = gaps;
       plan.bounded = true;
     }
     if (wantedNumbers) {
@@ -971,6 +1119,9 @@ export function readInboxEvidence({ memoryDir: dir, key, account, originalAccoun
     if (plan?.overBudget && plan.direction)
       return failure('INBOX_LIMIT', '所选方向的五分钟收件与来路超出上限，未交出片段。',
         '可保留原码和截止，去掉 direction 和 cursor 回到双侧短读。');
+    if (plan?.overBudget && query?.beforeBelief)
+      return failure('INBOX_LIMIT', '判断前这段收件与来路超出上限，未交出片段。',
+        '可将 from 设得更接近所选版，按当前权限重新核对。');
     if (plan?.overBudget && wordRange)
       return failure('INBOX_LIMIT', '按原词查记入时间超出本次读取范围，没有用残缺的时间线匹配。',
         '请用 from/to 缩短日期范围。只限一方不会缩小完整时间线。');

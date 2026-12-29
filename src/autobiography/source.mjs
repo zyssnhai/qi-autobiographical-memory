@@ -58,6 +58,7 @@ function pointers(list, budget) {
 // Its data properties cannot be getters. Do not expose this fast path in
 // the public API, which also accepts caller-owned objects.
 const direct = (o, k) => Object.hasOwn(o, k) ? o[k] : undefined;
+const digest = data => 'sha256:' + hash('sha256', JSON.stringify(data));
 function cardSourceParts(row, get = value) {
   if (!plain(row)) fail();
   const keys = fields.map(k => scalar(get(row, k) ?? ''));
@@ -72,19 +73,26 @@ function cardSourceParts(row, get = value) {
   // Never treat an old mark as sufficient if either is now present.
   const ids = ['messageId', 'message_id'].map(k => scalar(get(row, k) ?? ''));
   if (ids.some(id => id !== '')) data.push(ids);
-  if (get(row, 'replyInterrupted') === true) data.push('interrupted');
+  // Closing a turn can stop automatic appends without changing a single
+  // utterance. Admit that narrow case only with the matching pre-close card.
+  // Legacy interruptions, changed content and broken receipts stay distinct.
+  if (get(row, 'replyInterrupted') === true) {
+    const before = get(row, 'replyClosedOn');
+    if (!mark(before) || !['qq-owner', 'qq-self', 'pet-owner'].includes(keys[2]) ||
+        data[4].length || !data[5].length || digest(data) !== before) data.push('interrupted');
+  }
   return data;
 }
 
 export function parsedCardSourceKey(card) {
   try {
-    return 'sha256:' + hash('sha256', JSON.stringify(cardSourceParts(card, direct)));
+    return digest(cardSourceParts(card, direct));
   } catch { return null; }
 }
 
 export function cardSourceKey(card) {
   try {
-    return 'sha256:' + hash('sha256', JSON.stringify(cardSourceParts(card)));
+    return digest(cardSourceParts(card));
   } catch { return null; }
 }
 

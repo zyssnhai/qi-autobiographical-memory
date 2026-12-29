@@ -545,8 +545,17 @@ export function receiptLabel(row) {
   return row?.fromReceipts ? (row.receiptTies ? '【收件核回，同刻先后待核，回复指向不明】' : '【收件核回，回复指向不明】') : '';
 }
 
+// 码单列在引文之外。逐字核对只搜原有文字，不能命中回看提示。
+function reflectionHint(row) {
+  const code = row.reflection_code;
+  return row.reflection && /^rv1\.[a-f0-9]{32}$/.test(code) && !row.epistemic_degraded
+    ? '核当次判断用 query=' + code + '，view_at=reflection' : '';
+}
+
 export function traceExcerpt(row) {
-  return receiptLabel(row) + evidenceParts(row).map(p => p.label + ' ' + quotedEvidence(p.text)).join(' / ');
+  const hint = reflectionHint(row);
+  return receiptLabel(row) + evidenceParts(row).map(p => p.label + ' ' + quotedEvidence(p.text)).join(' / ')
+    + (hint ? '【' + hint + '】' : '');
 }
 
 // 只核对同一段内的逐字出现，不能把两人各说半句拼成证据，也不以“说过”推成“相信或答应过”。
@@ -616,6 +625,8 @@ function gistSegments(result, quote) {
     const prefix = '【原迹 ' + count + '】' + timing + ' · ';
     if (context) for (const row of context) rows.push(row);
     else for (const p of parts) rows.push({ ...p, label: prefix + receiptLabel(t) + p.label + (p.excerpt ? '（只核存下的文字）' : '') });
+    const hint = reflectionHint(t);
+    if (hint) rows.push({ label: prefix + hint });
   }
   for (const text of result.inferred_segments) rows.push({ label: INFERRED_FILL_MARK, text, kind: '推演补全' });
   return rows;

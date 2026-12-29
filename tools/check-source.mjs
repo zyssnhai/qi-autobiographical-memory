@@ -12,7 +12,7 @@ for (const line of readFileSync(join(root, 'SOURCE-SHA256.txt'), 'utf8').trimEnd
   assert(match && !expected.has(match[2]), 'unrecognized or duplicate path');
   expected.set(match[2], match[1]);
 }
-assert.equal(expected.size, 118);
+assert.equal(expected.size, 121);
 const seen = new Set();
 function walk(dir) {
   assert(lstatSync(join(root, dir)).isDirectory(), dir);
@@ -33,4 +33,4 @@ function walk(dir) {
 }
 walk('src');
 assert.deepEqual(seen, new Set(expected.keys()));
-console.log('Verified ' + seen.size + ' source files including 57 in src/autobiography.');
+console.log('Verified ' + seen.size + ' source files including 58 in src/autobiography.');

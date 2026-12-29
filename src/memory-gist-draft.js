@@ -20,9 +20,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 import { DEFAULT_VISIBILITY_CONTEXT, createVisibilityGate, loadSovereigntyForMemoryDir } from './memory-sovereignty.js';
-import { readTracesWithIntegrityCheck, recordBodyText } from './memory-trace.js';
+import { readTracesWithIntegrityCheck, recordBodyText, traceTurnLayout } from './memory-trace.js';
 import { GISTS_FILE, appendGist, draftInputs, draftInputsVisible, memoryDay, readGists } from './memory-gist.js';
-import { sourceVersion } from './memory-source-cache.js';
+import { dialogueProof, sourceVersion } from './memory-source-cache.js';
+import { accountScopeOf } from './qq-account-scope.js';
 import { isWellFormed } from './safe-text.js';
 import { appendJudgmentsDetailed, invalidJudgmentInput, inspectJudgments, judgmentPaths } from './memory-judgments.js';
 import { withMemoryWriterLock } from './memory-consolidate.js';
@@ -63,20 +64,42 @@ const SYSTEM_PROMPT = [
 function draftsPath(memoryDir) { return path.join(String(memoryDir), GIST_DRAFTS_FILE); }
 function statePath(memoryDir) { return path.join(String(memoryDir), GIST_DRAFT_STATE_FILE); }
 
-function writeAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+const RETRY_REPLACE = Symbol('draft-replace-busy');
+
+// 只归因于本地写入器亲自观察到的错误。外部生成器的 code、message 或同名字段不能当作落盘凭据。
+const failedWrites = new WeakMap();
+
+function writeAtomic(file, text, retryable = false, operation = 'drafts') {
   const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(10).toString('hex') + '.tmp';
   const bytes = Buffer.from(text);
+  let step = 'prepare';
   try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(tmp, bytes, { flag: 'wx', mode: 0o600, flush: !process.permission });
     if (!fs.readFileSync(tmp).equals(bytes)) throw draftError('DRAFT_STORAGE_FAILED');
+    step = 'replace';
     fs.renameSync(tmp, file);
+    step = 'verify';
     if (!fs.readFileSync(file).equals(bytes) || fs.existsSync(tmp)) throw draftError('DRAFT_STORAGE_FAILED');
   } catch (error) {
     if (error?.code !== 'EEXIST') {
-      try { fs.unlinkSync(tmp); } catch { /* 只清理本次临时文件，保留原始错误。 */ }
+      try {
+        fs.unlinkSync(tmp);
+        // 只有替换本身报占用，且仍能删除本次临时文件，才允许上层重新核验。替换后回读失败绝不重写。
+        if (retryable && step === 'replace' && (error?.code === 'EBUSY' ||
+          (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error?.code))) &&
+          !fs.lstatSync(tmp, { throwIfNoEntry: false })) return RETRY_REPLACE;
+      } catch { /* 只清理本次临时文件，保留原始错误。 */ }
     }
-    throw error;
+    // 替换本身也可能已生效后才抛错。在写锁内只比对一次整本，不再写、不提升已确认份数。
+    let observed = 'not_attempted';
+    if (step !== 'prepare') {
+      try { observed = fs.readFileSync(file).equals(bytes) ? 'same' : 'different'; }
+      catch (e) { observed = e?.code === 'ENOENT' ? 'absent' : 'unknown'; }
+    }
+    const failure = draftError('DRAFT_STORAGE_FAILED');
+    failedWrites.set(failure, { operation, step, observed });
+    throw failure;
   }
 }
 
@@ -90,7 +113,19 @@ function sha256(text) {
   return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
 }
 
-/** 读全部草案（文件里只有活着的草案；坏行忽略）。 */
+// 仅校验文件自身。引用的原件现在能不能读，仍由 sourceView 单独核对。
+function hasDraftShape(d) {
+  const text = s => typeof s === 'string' && s.trim().length > 0 && isWellFormed(s);
+  const refs = list => Array.isArray(list) && list.length > 0 && list.every(text);
+  return d?.status === 'draft' && text(d.draft_id) && /^[A-Za-z0-9_-]+$/u.test(d.draft_id)
+    && text(d.expires_at) && Number.isFinite(Date.parse(d.expires_at))
+    && new Date(d.expires_at).toISOString() === d.expires_at
+    && text(d.summary) && refs(d.trace_refs)
+    && (d.generator !== GIST_DRAFT_GENERATOR || (refs(d.draft_inputs?.refs)
+      && d.trace_refs.every(id => d.draft_inputs.refs.includes(id))));
+}
+
+/** 普通读取略去坏行。列出和写回用严格读取，以免把损坏当空白或过期。 */
 export function readDrafts(memoryDir, { strict = false } = {}) {
   let text = '';
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(draftsPath(memoryDir))); } catch (e) {
@@ -102,21 +137,21 @@ export function readDrafts(memoryDir, { strict = false } = {}) {
     if (!line.trim()) continue;
     try {
       const d = JSON.parse(line);
-      if (d && typeof d === 'object' && typeof d.draft_id === 'string') out.push(d);
+      if (hasDraftShape(d)) out.push(d);
       else if (strict) throw draftError('DRAFT_STORAGE_FAILED');
     } catch { if (strict) throw draftError('DRAFT_STORAGE_FAILED'); }
   }
   return out;
 }
 
-function writeDrafts(memoryDir, drafts) {
+function writeDrafts(memoryDir, drafts, retryable = false) {
   const file = draftsPath(memoryDir);
   if (!drafts.length) {
     try { fs.unlinkSync(file); } catch (e) { if (e.code !== 'ENOENT') throw e; }
     if (fs.lstatSync(file, { throwIfNoEntry: false })) throw draftError('DRAFT_STORAGE_FAILED');
     return;
   }
-  writeAtomic(file, drafts.map((d) => `${JSON.stringify(d)}\n`).join(''));
+  return writeAtomic(file, drafts.map((d) => `${JSON.stringify(d)}\n`).join(''), retryable);
 }
 
 /** 过期 / 不再是草案的直接删掉（不占容量）。返回删掉的条数。 */
@@ -125,6 +160,82 @@ export function expireDrafts(memoryDir, { now = Date.now() } = {}) {
   const alive = drafts.filter((d) => d.status === 'draft' && Date.parse(d.expires_at ?? '') > now);
   if (alive.length !== drafts.length) writeDrafts(memoryDir, alive);
   return drafts.length - alive.length;
+}
+
+// 父事件号按会话和日期生成，不能代替账号。只在本机分组，范围和消息号不进入提示。
+function draftScope(r) {
+  const scope = accountScopeOf(r);
+  const box = r.payload;
+  if ([r.qqScope, r.qq_scope, box?.qqScope, box?.qq_scope].some(v => v !== undefined && (!scope || v !== scope))) return null;
+  return JSON.stringify([scope, box?.conversation_key ?? '']);
+}
+
+// 跨副本切段后可能出现 [甲] 和 [甲，乙]。不把同一来源的字数和条数重复交给草案。
+// 接纳完整原迹，不拆句。缺少证据时不凭同文认作同源，入选也不证明见证独立。
+function draftMarks(records) {
+  const rows = new Map(), first = new Map(), conflict = new Set();
+  let scope;
+  for (const r of records) {
+    const group = draftScope(r);
+    if (!group || (scope !== undefined && group !== scope)) return new Map();
+    scope = group;
+    const marks = [r.trace_id];
+    if (r.payload?.turns && r.payload.qq_scope) {
+      const proof = dialogueProof(r, traceTurnLayout(r).turnLayout);
+      if (!proof.scoped || !proof.canonical) continue;
+      for (const [id, at] of proof.slots) {
+        marks.push(id);
+        if (at < 0) { conflict.add(id); continue; }
+        const t = r.payload.turns[at], prior = first.get(id);
+        if (prior && (prior.ref !== t.ref || prior.text !== t.text || prior.is_self !== t.is_self ||
+          prior.text_hash !== t.text_hash || prior.original_text_hash !== t.original_text_hash)) conflict.add(id);
+        first.set(id, t);
+      }
+      // 对话指针还包括时间、发言方等信息。没有平台编号时仍可核原来指针。
+      for (const ref of r.evidence_refs) if (/^msg:[a-f0-9]{20}$/.test(ref)) marks.push(ref);
+    }
+    rows.set(r, marks);
+  }
+  // 先看完本簇再选，不能凭文件顺序让同号冲突的一侧通过。
+  for (const [row, marks] of rows) if (marks.some(k => conflict.has(k))) rows.delete(row);
+  return rows;
+}
+
+function draftSelection(rows) {
+  const used = new Set();
+  return r => {
+    const marks = rows.get(r);
+    if (!marks || marks.some(k => used.has(k))) return false;
+    for (const k of marks) used.add(k);
+    return true;
+  };
+}
+
+function coveredSources(dir) {
+  const covered = new Set();
+  for (const g of readGists(path.join(dir, GISTS_FILE)).latest.values()) {
+    if (g.retired) continue;
+    // 2026-12-12：EST 闭合事件时会自动给每条原迹写一条 first_person_immersed 流水轮廓；
+    // 只有经过反思整理（或她已采纳）的 third_person_reflective 正式梗概才算已覆盖。
+    if (g.perspective !== 'third_person_reflective') continue;
+    for (const ref of g.trace_refs ?? []) covered.add(ref);
+  }
+  return covered;
+}
+
+function draftClusters(traces, byRecord) {
+  const clusters = new Map();
+  for (const r of traces) {
+    const key = r.event_span?.parent_episode_id || r.trace_id;
+    const scope = draftScope(r);
+    if (!scope) continue;
+    const batch = JSON.stringify([key, scope]);
+    if (!clusters.has(batch)) clusters.set(batch, { key, records: [] });
+    const cluster = clusters.get(batch);
+    cluster.records.push(r);
+    byRecord?.set(r, cluster);
+  }
+  return clusters;
 }
 
 // 始终检查完整原迹，单看 trace_id 会漏掉逐句撤回、正文哈希屏障和损坏的原迹。
@@ -137,7 +248,30 @@ function sourceView(dir) {
     && r.privacy_domain === 'shared_with_owner');
   const visible = gate.filterVisibleRecords(eligible, DEFAULT_VISIBILITY_CONTEXT);
   const index = new Map(visible.map((r) => [r.trace_id, r]));
-  return { records: visible, allows: (inputs) => draftInputsVisible(inputs, index, gate) };
+  // 迟到的副本也可能与原输入同号异文。只在这次可读的同簇里复核，不能把旁证装进旧稿。
+  // 每份快照按需分组一次。没有同号冲突时不另读正式梗概。
+  let byRecord, covered;
+  function consistent(row) {
+    if (!row.payload?.qq_scope || !row.payload.turns?.some(t => t.message_id)) return true;
+    if (!byRecord) {
+      byRecord = new Map();
+      draftClusters(visible, byRecord);
+    }
+    const cluster = byRecord.get(row);
+    if (!cluster) return false;
+    if ((cluster.marks ??= draftMarks(cluster.records)).has(row)) return true;
+    // 与选材保持相同的覆盖范围。即使采纳写到一半，原稿实际输入也必须继续核对。
+    covered ??= coveredSources(dir);
+    if (!covered.size) return false;
+    const peers = cluster.peers ??= cluster.records.filter(r => !covered.has(r.trace_id));
+    if (covered.has(row.trace_id)) return draftMarks([...peers, row]).has(row);
+    return (cluster.current ??= draftMarks(peers)).has(row);
+  }
+  return { records: visible, allows(inputs) {
+    if (!draftInputsVisible(inputs, index, gate)) return false;
+    const records = inputs.refs.map(id => index.get(id));
+    return records.every(draftSelection(draftMarks(records))) && records.every(consistent);
+  } };
 }
 
 /**
@@ -149,31 +283,21 @@ export function selectDraftCandidates(memoryDir, { config = {} } = {}) {
   const dir = String(memoryDir);
   const traces = sourceView(dir)?.records ?? [];
   if (!traces.length) return [];
-  const covered = new Set();
-  for (const g of readGists(path.join(dir, GISTS_FILE)).latest.values()) {
-    if (g.retired) continue;
-    // 2026-12-12：EST 闭合事件时会自动给每条原迹写一条 first_person_immersed 流水轮廓；
-    // 只有经过反思整理（或她已采纳）的 third_person_reflective 正式梗概才算已覆盖。
-    if (g.perspective !== 'third_person_reflective') continue;
-    for (const ref of g.trace_refs ?? []) covered.add(ref);
-  }
+  const covered = coveredSources(dir);
   const drafted = new Set(readDrafts(dir, { strict: true }).map((d) => d.prompt_hash));
-  const clusters = new Map();
-  for (const r of traces) {
-    const key = r.event_span?.parent_episode_id || r.trace_id;
-    if (!clusters.has(key)) clusters.set(key, []);
-    clusters.get(key).push(r);
-  }
+  const clusters = draftClusters(traces);
   const out = [];
-  for (const [key, records] of clusters) {
+  for (const { key, records } of clusters.values()) {
     const uncovered = records.filter((r) => !covered.has(r.trace_id));
     if (!uncovered.length) continue;
     const chars = uncovered.reduce((n, r) => n + recordBodyText(r).length, 0);
     if (uncovered.length < cfg.minTraces || chars < cfg.minSourceChars) continue;
     const prompt = buildDraftPrompt({ records: uncovered }, cfg);
-    if (drafted.has(prompt.prompt_hash)) continue;
-    const salience = Math.max(...uncovered.map((r) => Number(r.salience ?? r.phenomenology?.vividness ?? 0) || 0));
-    out.push({ key, records: uncovered, prompt, salience, at: Date.parse(uncovered[uncovered.length - 1].created_at ?? '') || 0 });
+    if (prompt.traceIds.length < cfg.minTraces || prompt.sourceChars < cfg.minSourceChars || drafted.has(prompt.prompt_hash)) continue;
+    const ids = new Set(prompt.traceIds);
+    const selected = uncovered.filter(r => ids.has(r.trace_id));
+    const salience = Math.max(...selected.map((r) => Number(r.salience ?? r.phenomenology?.vividness ?? 0) || 0));
+    out.push({ key, records: selected, prompt, salience, at: Date.parse(selected.at(-1)?.created_at ?? '') || 0 });
   }
   return out.sort((a, b) => (b.salience - a.salience) || (b.at - a.at));
 }
@@ -190,13 +314,15 @@ export function buildDraftPrompt(cluster, config = {}) {
     const line = ' ' + (day ? day + ' ' : '') + note + JSON.stringify(body);
     return body && TRACE_RE.test(r.trace_id) ? [{ r, i, line, size: body.length }] : [];
   });
+  const marks = draftMarks(cluster.records);
   function pack(order) {
     const selected = [];
+    const accept = draftSelection(marks);
     let used = prefix.length;
     let sourceChars = 0;
     for (const row of order) {
       const cost = ('\n[' + (selected.length + 1) + ']').length + row.line.length;
-      if (used + cost > maxInputChars) continue;
+      if (used + cost > maxInputChars || !accept(row.r)) continue;
       selected.push(row);
       used += cost;
       sourceChars += row.size;
@@ -297,8 +423,8 @@ function ledger(dir, now) {
   };
 }
 
-function saveLedger(dir, state) {
-  writeAtomic(statePath(dir), JSON.stringify(state, null, 2) + '\n');
+function saveLedger(dir, state, operation) {
+  writeAtomic(statePath(dir), JSON.stringify(state, null, 2) + '\n', false, operation);
 }
 
 // 短暂持写锁，只保护读取、复核和预扣。网络等待期间不占用记忆写锁。
@@ -315,7 +441,7 @@ function beginAttempt(dir, prompt, cfg, now, quiet, model) {
     state.chars += input + MAX_REPLY_CHARS;
     state.model = String(model ?? '').slice(0, 60);
     state.recent = [...state.recent.filter((hash) => hash !== prompt.prompt_hash), prompt.prompt_hash].slice(-256);
-    saveLedger(dir, state);
+    saveLedger(dir, state, 'reserve');
     return state.day;
   }, { owner: 'gist-draft-reserve' });
   if (!out.acquired) throw draftError('DRAFT_BUSY');
@@ -329,7 +455,7 @@ function settleAttempt(dir, day, now, size) {
     const state = ledger(dir, now);
     if (state.chars < MAX_REPLY_CHARS) return;
     state.chars -= MAX_REPLY_CHARS - size;
-    saveLedger(dir, state);
+    saveLedger(dir, state, 'settle');
   }, { owner: 'gist-draft-settle' });
 }
 
@@ -345,6 +471,7 @@ export async function runGistDrafting(input = {}) {
   try { return await runDraftBatch(result, input); }
   catch (error) {
     // 存储与锁异常也不得让维护日志带出路径或正文。已完成的次数仍可核对。
+    if (failedWrites.has(error)) result.storage = failedWrites.get(error);
     const code = SAFE_ERRORS.has(error?.code) ? error.code : 'DRAFT_STORAGE_FAILED';
     result.errors += 1;
     result.lastError = code;
@@ -403,6 +530,8 @@ async function runDraftBatch(result, { memoryDir, generate, model = '', now = Da
       if (raw.length > MAX_REPLY_CHARS) throw draftError('TOO_LARGE');
       settleAttempt(dir, day, clock(), raw.length);
     } catch (error) {
+      // 预扣和结算都可能写失败。这一批到此为止，保留实际调用数，不按请求失败再花额度。
+      if (failedWrites.has(error)) throw error;
       const code = SAFE_ERRORS.has(error?.code) ? error.code : 'DRAFT_REQUEST_FAILED';
       note(code.toLowerCase());
       if (code === 'DRAFT_ACTIVE') { result.yielded = true; break; }
@@ -422,10 +551,13 @@ async function runDraftBatch(result, { memoryDir, generate, model = '', now = Da
       if (verdict.shape) (result.shapes ??= []).push(verdict.shape);
       continue;
     }
-    const written = withMemoryWriterLock(dir, () => {
-      if (!sourceView(dir)?.allows(prompt.inputs)) return false;
+    const save = (before = null) => withMemoryWriterLock(dir, () => {
+      if (!sourceView(dir)?.allows(prompt.inputs)) return 'source';
       const drafts = readDrafts(dir, { strict: true });
-      if (drafts.some((d) => d.prompt_hash === prompt.prompt_hash)) return false;
+      if (drafts.some((d) => d.prompt_hash === prompt.prompt_hash)) return 'duplicate';
+      if (before && (JSON.stringify(drafts) !== JSON.stringify(before) ||
+        !selectDraftCandidates(dir, { config: cfg }).some(c => c.prompt.prompt_hash === prompt.prompt_hash &&
+          c.prompt.inputs.hash === prompt.inputs.hash))) return 'changed';
       const draft = {
         schema_version: '2.1',
         draft_id: `gd_${now.toString(36)}_${crypto.randomBytes(5).toString('hex')}`,
@@ -441,37 +573,65 @@ async function runDraftBatch(result, { memoryDir, generate, model = '', now = Da
         trace_refs: verdict.cited,
         summary: verdict.summary,
       };
-      writeDrafts(dir, [...drafts, draft]);
-      return true;
+      return writeDrafts(dir, [...drafts, draft], !before) === RETRY_REPLACE ? { retry: drafts } : true;
     }, { owner: 'gist-draft' });
-    if (written.acquired && written.result) result.drafted += 1;
-    else note('not_written');
+    let written = save();
+    if (written.result?.retry) {
+      // 只让一次。等待期间不占写锁，不重发请求、不重复扣额，重新入锁后再核旧档和原迹。
+      await new Promise(resolve => setTimeout(resolve, 50));
+      if (!quiet()) { result.yielded = true; note('draft_active'); break; }
+      written = save(written.result.retry);
+    }
+    if (written.acquired && written.result === true) result.drafted += 1;
+    else {
+      note('not_written');
+      const reason = written.acquired ? written.result : 'busy';
+      const blocked = result.unwritten ??= {};
+      blocked[reason] = (blocked[reason] ?? 0) + 1;
+    }
   }
   return result;
 }
 
 /** 她看得到的草案：没过期、引用的原迹现在都还看得见（收起 / 删掉的连带不给）。 */
-export function listDrafts(memoryDir, { now = Date.now() } = {}) {
+export function listDrafts(memoryDir, { now = Date.now(), strict = false } = {}) {
   const dir = String(memoryDir);
-  const drafts = readDrafts(dir);
+  const drafts = readDrafts(dir, { strict });
   if (!drafts.length) return [];
   const view = sourceView(dir);
+  if (strict && !view) throw draftError('DRAFT_SOURCE_CHANGED');
   if (!view) return [];
-  return drafts.filter((d) => d.status === 'draft'
+  const visible = drafts.filter((d) => d.status === 'draft'
     && Date.parse(d.expires_at ?? '') > now
     && Array.isArray(d.trace_refs) && d.trace_refs.length
     && view.allows(d.draft_inputs)
     && d.trace_refs.every((id) => d.draft_inputs.refs.includes(id)));
+  if (strict) {
+    // 只检查将要列出的编号能否唯一定位，重复项无法由采纳或放弃动作区分。
+    const counts = new Map();
+    for (const d of drafts) counts.set(d.draft_id, (counts.get(d.draft_id) ?? 0) + 1);
+    if (visible.some(d => counts.get(d.draft_id) !== 1)) throw draftError('DRAFT_STORAGE_FAILED');
+  }
+  return visible;
 }
+
+// 只供对照上次列出的这一份。可见性、有效期和采纳写锁仍须重新核对。
+export function draftReviewToken(dir, draft, revision = '') {
+  return 'dr1.' + sha256(JSON.stringify([path.resolve(dir), revision, draft])).slice(0, 32);
+}
+
+const staleSelection = () => ({ ok: false, code: 'DRAFT_SELECTION_CHANGED',
+  text: '不能核对所选草案，本次未处理。请用 list 重新查看。' });
 
 // 原因只写进判断日志。首版梗概保留本次采纳的摘要值，重试时才能确认
 // 刚写下的改写、它看过的原件和配套理由确实来自同一次选择。
-function adoptionKey(draft, summary, reason) {
-  return 'sha256:' + sha256(JSON.stringify(['adopt-v1', draft.draft_id, draft.summary,
-    draft.trace_refs, draft.draft_inputs.hash, summary, reason]));
+function adoptionKey(draft, summary, reason, direct = draft.trace_refs) {
+  const kept = JSON.stringify(direct) === JSON.stringify(draft.trace_refs);
+  return 'sha256:' + sha256(JSON.stringify([kept ? 'adopt-v1' : 'adopt-v2', draft.draft_id, draft.summary,
+    draft.trace_refs, draft.draft_inputs.hash, summary, reason, ...(!kept ? [direct] : [])]));
 }
 
-function adoptionState(dir, id, draft, summary, reason, key) {
+function adoptionState(dir, id, draft, summary, reason, key, direct) {
   const book = readGists(path.join(dir, GISTS_FILE));
   const previous = book.latest.get(id);
   const first = book.all.find(g => g.gist_id === id);
@@ -484,17 +644,22 @@ function adoptionState(dir, id, draft, summary, reason, key) {
     if (journal.history.length) wrong();
     return { written: false };
   }
+  // 旧版改写始终沿用原稿全部引用。只为已写下的同一选择补步，不能重写上次的范围。
+  const links = JSON.stringify(first.trace_refs);
+  if (links !== JSON.stringify(direct) && links !== JSON.stringify(draft.trace_refs)) wrong();
   const same = gist => gist && !gist.retired && !gist.history_only
     && gist.summary === summary && gist.perspective === 'third_person_reflective' && gist.level === 'general_event'
     && gist.draft_inputs?.hash === draft.draft_inputs.hash
     && JSON.stringify(gist.draft_inputs.refs) === JSON.stringify(draft.draft_inputs.refs)
-    && JSON.stringify(gist.trace_refs) === JSON.stringify(draft.trace_refs);
+    && JSON.stringify(gist.trace_refs) === links;
   if (first.version !== 1 || !same(first) || !same(previous)) wrong();
   const saved = journal.history.filter(row => row.trigger_type === 'adopted_gist_draft');
   if (saved.length && (saved.length !== 1 || !saved[0].view_id || saved[0].target_trace_id !== id || saved[0].why !== reason)) wrong();
   if (!saved.length && journal.history.length) wrong();
   // 无摘要的旧档只有在两笔已经齐全、理由完全相符时，才可补做最后的草案清理。
-  if (Object.hasOwn(first, 'adoption_key') ? first.adoption_key !== key : !saved.length) wrong();
+  const original = links === JSON.stringify(draft.trace_refs);
+  const expected = original ? adoptionKey(draft, summary, reason) : key;
+  if (Object.hasOwn(first, 'adoption_key') ? first.adoption_key !== expected : !original || !saved.length) wrong();
   return { previous, written: saved.length === 1 };
 }
 
@@ -502,9 +667,10 @@ function adoptionState(dir, id, draft, summary, reason, key) {
  * 她采纳一份草案：变成正式梗概（可以先改写），并记一条 L3「我采纳了这段整理」。草案随即从文件里删掉。
  * @returns {{ok:boolean, text:string, gist?:object}}
  */
-export function adoptDraft(memoryDir, draftId, { summary = '', why = '', now = Date.now() } = {}) {
+export function adoptDraft(memoryDir, draftId, { summary = '', why = '', now = Date.now(), expectedReview, revision } = {}) {
   const dir = String(memoryDir);
   const draft = listDrafts(dir, { now }).find((d) => d.draft_id === String(draftId ?? '').trim());
+  if (expectedReview !== undefined && (!draft || draftReviewToken(dir, draft, revision) !== expectedReview)) return staleSelection();
   if (!draft) return { ok: false, text: '没有这份草案（可能已经过期、被你拒了，或者它引用的记忆被收起 / 删掉了）。' };
   const inputError = problem => ({ ok: false, code: 'DRAFT_INPUT_INVALID', text: problem + ' 本次未写入，草案仍在。' });
   if (typeof summary !== 'string' || !isWellFormed(summary) || typeof why !== 'string') {
@@ -515,12 +681,20 @@ export function adoptDraft(memoryDir, draftId, { summary = '', why = '', now = D
   const reason = why.trim() || (finalSummary !== draft.summary ? '把一段整理草案改写后采纳为梗概' : '把一段整理草案采纳为梗概');
   const invalid = invalidJudgmentInput([{ id: draft.draft_id, why: reason }]);
   if (invalid) return inputError(invalid.problem);
-  // 和起草使用同一把尺。只把已经核验过的引用折回当时的序号，落盘仍用完整编号。
-  const compact = finalSummary.replace(/\[(tr_[A-Za-z0-9_:.\-]{1,80})\]/g, (m, id) =>
-    draft.trace_refs.includes(id) ? '[' + (draft.draft_inputs.refs.indexOf(id) + 1) + ']' : m);
-  if (/\[tr_/i.test(compact)) {
-    return { ok: false, text: '改写里有这份草案没有引用的编号，请先核对出处。' };
+  // 生成时的数字下标没有跨次含义。改写可不用标记，写了只认本份已引用的完整编号。
+  const direct = new Set();
+  const residue = finalSummary.replace(/\[(tr_[A-Za-z0-9_:.\-]{1,80})\]/gu, (m, id) => {
+    if (!draft.trace_refs.includes(id)) return m;
+    direct.add(id);
+    return ' ';
+  });
+  if (/[\[【]\s*(?:tr_|[0-9][0-9\s,、-]*[\]】])/iu.test(residue.normalize('NFKC').replace(/\p{Cf}/gu, '')) ||
+      /[\p{Cc}\p{Zl}\p{Zp}\u202a-\u202e\u2066-\u2069]/u.test(finalSummary)) {
+    return inputError('改写可以不写引用。若要标出依据，请从这份草案原样带回 [tr_…]，不用临时数字序号或控制符。');
   }
+  const cited = direct.size ? [...direct] : draft.trace_refs;
+  const compact = finalSummary.replace(/\[(tr_[A-Za-z0-9_:.\-]{1,80})\]/gu, (_, id) =>
+    '[' + (draft.draft_inputs.refs.indexOf(id) + 1) + ']');
   if (compact.length > 300) return { ok: false, text: '改写后的梗概太长了（引用按短序号计，上限 300 字）。' };
   let out;
   try {
@@ -531,15 +705,16 @@ export function adoptDraft(memoryDir, draftId, { summary = '', why = '', now = D
       const file = path.join(dir, GISTS_FILE);
       const gistId = 'gs_adopt_' + sha256(draft.draft_id).slice(0, 32);
       const drafts = readDrafts(dir, { strict: true });
-      if (drafts.filter(d => d.draft_id === draft.draft_id).length !== 1) throw draftError('DRAFT_REVIEW_MISMATCH');
-      const key = adoptionKey(draft, finalSummary, reason);
-      const state = () => adoptionState(dir, gistId, draft, finalSummary, reason, key);
+      const selected = drafts.filter(d => d.draft_id === draft.draft_id);
+      if (selected.length !== 1 || JSON.stringify(selected[0]) !== JSON.stringify(draft)) throw draftError('DRAFT_REVIEW_MISMATCH');
+      const key = adoptionKey(draft, finalSummary, reason, cited);
+      const state = () => adoptionState(dir, gistId, draft, finalSummary, reason, key, cited);
       const { previous, written } = state();
       const sources = sourceView(dir);
       if (!sources?.allows(draft.draft_inputs)) return null;
       if (!previous) appendGist(file, {
         gist_id: gistId, level: 'general_event', perspective: 'third_person_reflective',
-        summary: finalSummary, trace_refs: draft.trace_refs, draft_inputs: draft.draft_inputs,
+        summary: finalSummary, trace_refs: cited, draft_inputs: draft.draft_inputs,
       }, { sourceRecords: sources.records, adoptionKey: key, flush: !process.permission });
       if (!written) {
         const result = appendJudgmentsDetailed(dir, [{
@@ -568,7 +743,7 @@ export function adoptDraft(memoryDir, draftId, { summary = '', why = '', now = D
 }
 
 /** 她不要这份草案：立刻删掉。 */
-export function dismissDraft(memoryDir, draftId) {
+export function dismissDraft(memoryDir, draftId, { now = Date.now(), expectedReview, revision } = {}) {
   const dir = String(memoryDir);
   const id = String(draftId ?? '').trim();
   const out = withMemoryWriterLock(dir, () => {
@@ -577,10 +752,17 @@ export function dismissDraft(memoryDir, draftId) {
     const left = drafts.filter((d) => d.draft_id !== id);
     if (left.length === drafts.length) return false;
     if (drafts.length - left.length !== 1) return null;
+    if (expectedReview !== undefined) {
+      const chosen = drafts.find(d => d.draft_id === id);
+      const current = listDrafts(dir, { now }).find(d => d.draft_id === id);
+      if (!current || JSON.stringify(current) !== JSON.stringify(chosen) ||
+        draftReviewToken(dir, current, revision) !== expectedReview) return 'changed';
+    }
     try { writeDrafts(dir, left); } catch { return null; }
     return true;
   }, { owner: 'gist-draft-dismiss' });
   if (!out.acquired) return { ok: false, text: '记忆正在整理，稍等一下。' };
+  if (out.result === 'changed') return staleSelection();
   if (out.result === null) return { ok: false, code: 'DRAFT_DELETE_FAILED', text: '删除失败，请稍后再试。' };
   return out.result ? { ok: true, text: '删掉了这份草案。' } : { ok: false, text: '没有这份草案。' };
 }

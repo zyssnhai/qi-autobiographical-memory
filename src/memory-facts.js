@@ -46,6 +46,8 @@ export const DEFAULT_FACT_SOURCE = 'first_hand_dialogue';
 export const FACTS_VISIBILITY_CONTEXT = Object.freeze({ channel: 'internal', origin: 'system' });
 const FACT_TAG_RE = /\s*\[src:([a-z_]+)\|at:(\d{4}-\d{2}-\d{2})(?:\|ref:([A-Za-z0-9_:.\-]{1,80}))?\]\s*$/;
 
+const RESERVED_FACT_MARK = /\[\s*(?:src|retired)\s*[:：]|\|\s*ref\s*[:：]/i;
+
 /** 进「确凿」块的来源：他亲口说的、你们一起定的、老条目（主人整理的）。 */
 export const CONFIRMED_FACT_SOURCES = Object.freeze(['first_hand_dialogue', 'shared_agreement', LEGACY_UNCLASSIFIED]);
 /** 其余来源单列待核，前面带上怎么来的。 */
@@ -91,15 +93,20 @@ function writeTextAtomic(file, text) {
 }
 
 /** 读事实层原文；没有就是空串（不报错——大多数新角色一开始没有这层）。 */
-export function readFacts(memoryDir) {
-  const file = factsPath(memoryDir);
+export function readFactsChecked(memoryDir) {
   try {
-    let text = fs.readFileSync(file, 'utf8');
-    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
-    return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-  } catch {
+    const bytes = fs.readFileSync(factsPath(memoryDir));
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/\r\n?/g, '\n').trim();
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      throw Object.assign(new Error('原来的事实记录暂时无法完整读取。这次没有改动。'), { code: 'FACT_UNREADABLE' });
+    }
     return '';
   }
+}
+
+export function readFacts(memoryDir) {
+  try { return readFactsChecked(memoryDir); } catch { return ''; }
 }
 
 function label(value, fallback) {
@@ -134,8 +141,21 @@ export function factEntryVisible(entry, vis, context = FACTS_VISIBILITY_CONTEXT)
   return true;
 }
 
-function clipTo(text, max) {
-  return text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text;
+// 条数或字数到头时，整条留待下次。否定、更正和范围都可能只在最后几个字。
+export function wholeFactLines(text, max, maxRows = Infinity) {
+  const limit = Math.max(0, Math.floor(max));
+  const rows = text.split('\n');
+  if (text.length <= limit && rows.length <= maxRows) return text;
+  const marker = '…（篇幅有限，另有记录未列）';
+  if (limit < marker.length) return limit ? '…' : '';
+  const whole = [];
+  let left = limit - marker.length;
+  for (const row of rows) {
+    if (whole.length >= maxRows || row.length + 1 > left) break;
+    whole.push(row);
+    left -= row.length + 1;
+  }
+  return [...whole, marker].join('\n');
 }
 
 /**
@@ -149,11 +169,11 @@ export function clipFactsBody(text, max) {
   const limit = Math.max(40, Number(max) || 0);
   if (s.length <= limit) return s;
   const lines = s.split('\n');
-  if (lines.length < 4 || limit < 160) return clipTo(s, limit);
+  if (lines.length < 4 || limit < 160) return wholeFactLines(s, limit);
   const marker = (omitted) => `…（中间省略 ${omitted} 行较早记录，需核对可用 memory_search 查事实层）…`;
   const reserve = marker(lines.length).length + 2;
   const usable = limit - reserve;
-  if (usable < 80) return clipTo(s, limit);
+  if (usable < 80) return wholeFactLines(s, limit);
   const headBudget = Math.floor(usable * 0.55);
   const tailBudget = usable - headBudget;
 
@@ -188,10 +208,10 @@ export function clipFactsBody(text, max) {
     tail.shift();
     ti += 1;
   }
-  if (!head.length || !tail.length) return clipTo(s, limit);
+  if (!head.length || !tail.length) return wholeFactLines(s, limit);
   const omitted = Math.max(1, ti - hi + 1);
   const combined = `${head.join('\n')}\n${marker(omitted)}\n${tail.join('\n')}`;
-  return combined.length <= limit ? combined : clipTo(combined, limit);
+  return combined.length <= limit ? combined : wholeFactLines(combined, limit);
 }
 
 /**
@@ -217,8 +237,10 @@ export function* visibleFactLines(raw, vis, context = FACTS_VISIBILITY_CONTEXT) 
     if (/^##+\s/.test(body)) inRetired = RETIRED_SECTION_RE.test(body);
     if (inRetired || /\[retired:/i.test(body)) continue;
     const entry = parseFactLine(line) ?? (body ? parseFactLine(`- ${body}`) : null);
+    // 合法的尾标已由 parseFactLine 去掉。剩下的残标、双标都不能按无标旧条目采用。
+    if (entry && RESERVED_FACT_MARK.test(entry.text)) continue;
     if (entry && filters.some((filter) => !factEntryVisible(entry, filter, context))) continue;
-    yield { line, entry };
+    yield { line, entry, display: line.replace(FACT_TAG_RE, '').trimEnd() };
   }
 }
 
@@ -267,7 +289,7 @@ export function factsPromptBlock(memoryDir, { maxChars = FACTS_INJECT_MAX_CHARS,
       `【你确凿知道的事（关于${who}）】`,
       `（这些是已经确认过的事实，不是设定；和零散的记忆冲突时以这里为准。如果今天的${who}和这里不一样，以${who}今天说的为准。）`,
       '',
-      clipFactsBody(body, Math.max(200, maxChars - pendingBody.length)),
+      clipFactsBody(body, Math.max(200, maxChars - Math.min(1200, pendingBody.length))),
       '',
     );
   }
@@ -276,7 +298,7 @@ export function factsPromptBlock(memoryDir, { maxChars = FACTS_INJECT_MAX_CHARS,
       '【听来的 / 推断的（还没核实）】',
       `（这些不是${who}亲口确认的，别当成确定的事说；要用就说「听说」「我猜」，或者找机会问${who}。）`,
       '',
-      clipTo(pendingBody, Math.min(1200, maxChars)),
+      wholeFactLines(pendingBody, Math.min(1200, maxChars)),
       '',
     );
   }
@@ -301,12 +323,7 @@ export function factNoteQuota(memoryDir, { now = Date.now() } = {}) {
   return { day, used, left: Math.max(0, FACT_NOTES_PER_DAY - used) };
 }
 
-/**
- * 她自己追加一条事实。
- * 追加到文件末尾的「她后来记下的」小节；同一天且同内容的重复直接忽略（不算配额）。
- * 2026-12-05：尾部自动带 `[src:<source>|at:<日期>]`；source 不在 FACT_SOURCE_TYPES 里直接拒绝。
- */
-export function appendFact(memoryDir, text, { now = Date.now(), source = DEFAULT_FACT_SOURCE, ref = '' } = {}) {
+function factInput(text, source, ref) {
   const refId = String(ref ?? '').trim();
   if (refId && !/^[A-Za-z0-9_:.\-]{1,80}$/.test(refId)) {
     throw Object.assign(new Error(`关联的记忆 id 格式不对：${refId.slice(0, 40)}`), { code: 'FACT_BAD_REF' });
@@ -332,15 +349,46 @@ export function appendFact(memoryDir, text, { now = Date.now(), source = DEFAULT
       { code: 'FACT_TOO_LONG' }
     );
   }
+  if (RESERVED_FACT_MARK.test(clean)) throw Object.assign(new Error('正文里有无法分清的来源或退役标记。请用单独的来源和引用字段。'), { code: 'FACT_MARKUP' });
+  return { clean, sourceType, refId };
+}
 
-  const quota = factNoteQuota(memoryDir, { now });
-  const current = readFacts(memoryDir);
-  const activePart = current.split('\n').findIndex((l) => RETIRED_SECTION_RE.test(l.trim())) >= 0
-    ? current.split('\n').slice(0, current.split('\n').findIndex((l) => RETIRED_SECTION_RE.test(l.trim()))).join('\n')
-    : current;
-  if (activePart.includes(clean)) {
-    return { ok: true, duplicate: true, text: clean, left: quota.left };
+function matchingFact(current, { clean, sourceType, refId }, replacing = false) {
+  // 同文不能替另一份来源作证。旧格式每行只有一个 ref，改写和退役也要求唯一命中。
+  // 不能把不同来源悄悄报成已保存，也不能追加一条旧入口无法单独收回的同文。
+  let matched = false, included = false;
+  for (const { line, entry } of visibleFactLines(current, null)) {
+    if (!entry || /^#+\s/.test(line.trim())) continue;
+    const prior = entry.text.replace(/\s+/g, ' ').trim();
+    if (prior !== clean) {
+      if (prior.includes(clean) || (prior.length >= 4 && clean.includes(prior))) included = true;
+      continue;
+    }
+    if (entry.source_type === sourceType && (entry.ref ?? '') === refId) {
+      if (!replacing) return true;
+      included = true;
+      continue;
+    }
+    matched = true;
   }
+  if (matched) throw Object.assign(new Error('本次来源未记入。同文不能证明出处相同。请核对来源，另记时写清各自依据的区别，确需改正才用 replaces。'),
+    { code: 'FACT_SOURCE_CONFLICT' });
+  if (included) throw Object.assign(new Error('本次没有写入。两条正文互相重合，日后无法单独收回，请补足能区分两条的完整意思后再记。'),
+    { code: 'FACT_TEXT_OVERLAP' });
+  return false;
+}
+
+/**
+ * 她自己追加一条事实。
+ * 追加到「她后来记下的」小节。现行正文、来源类别和关联编号都相同才算重复，不再占配额。
+ * 2026-12-05：尾部自动带 `[src:<source>|at:<日期>]`；source 不在 FACT_SOURCE_TYPES 里直接拒绝。
+ */
+export function appendFact(memoryDir, text, { now = Date.now(), source = DEFAULT_FACT_SOURCE, ref = '' } = {}) {
+  const incoming = factInput(text, source, ref);
+  const { clean, sourceType, refId } = incoming;
+  const current = readFactsChecked(memoryDir);
+  const quota = factNoteQuota(memoryDir, { now });
+  if (matchingFact(current, incoming)) return { ok: true, duplicate: true, text: clean, left: quota.left };
   if (quota.left <= 0) {
     throw Object.assign(new Error(`今天已经记了 ${FACT_NOTES_PER_DAY} 条（配额用完）。可以用 replaces 把它并进今天已记的某一条（改正不占配额），或者明天再记。`
       + `真想现在改，也可以直接改文件：${factsPath(memoryDir)}（一行一条，写成「- 内容 [src:来源|at:YYYY-MM-DD]」，放在「## 已经不成立的」上面）。`), { code: 'FACT_QUOTA' });
@@ -417,7 +465,7 @@ export const RETIRED_SECTION_RE = /^##+\s*已经不成立/;
 export function retireFact(memoryDir, match, { now = Date.now(), replacement = '', source = DEFAULT_FACT_SOURCE, ref = '' } = {}) {
   const needle = String(match ?? '').replace(/\s+/g, ' ').trim();
   if (needle.length < 4) throw Object.assign(new Error('要改哪一条？给那一行里的一段原话（至少 4 个字）'), { code: 'FACT_MATCH_SHORT' });
-  const raw = readFacts(memoryDir);
+  const raw = readFactsChecked(memoryDir);
   if (!raw) throw Object.assign(new Error('事实层还是空的'), { code: 'FACT_EMPTY_FILE' });
   const lines = raw.split('\n');
   let inRetired = false;
@@ -442,10 +490,9 @@ export function retireFact(memoryDir, match, { now = Date.now(), replacement = '
   // 新的一行要放在「已经不成立的」小节之前（否则会被注入跳过）
   let added = '';
   if (String(replacement ?? '').trim()) {
-    const clean = String(replacement).replace(/\s+/g, ' ').replace(/^[-·\s]+/, '').replace(FACT_TAG_RE, '').trim();
-    if (clean.length > FACT_NOTE_MAX_CHARS) throw Object.assign(new Error(`新的这条太长了（上限 ${FACT_NOTE_MAX_CHARS} 字）`), { code: 'FACT_TOO_LONG' });
-    const sourceType = FACT_SOURCE_TYPES.includes(source) ? source : DEFAULT_FACT_SOURCE;
-    const refId = /^[A-Za-z0-9_:.\-]{1,80}$/.test(String(ref ?? '')) ? String(ref) : '';
+    const incoming = factInput(replacement, source, ref);
+    matchingFact(text, incoming, true);
+    const { clean, sourceType, refId } = incoming;
     added = `- ${clean} [src:${sourceType}|at:${todayKey(now)}${refId ? `|ref:${refId}` : ''}]`;
     const all = text.split('\n');
     text = insertBeforeRetired(all, added);

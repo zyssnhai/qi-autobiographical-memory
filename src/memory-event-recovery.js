@@ -5,7 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { appendTrace, computeTraceHash, readTracesWithIntegrityCheck, validTextHash } from './memory-trace.js';
+import { appendTrace, computeTraceHash, internalTraceId, readTracesWithIntegrityCheck, validTextHash } from './memory-trace.js';
 import { appendGist, readGists, validateGist } from './memory-gist.js';
 import { blockedByPurge, loadSovereigntyForMemoryDir, sovereigntyVersion } from './memory-sovereignty.js';
 import { assertNoCoTKeys, INTERNAL_PENDING_FILE, isInternalPendingFile } from './memory-tape-fields.js';
@@ -71,7 +71,7 @@ function put(dir, data, name, fallback = '') {
 export function queueInternal(dir, item) {
   assertNoCoTKeys(item, 'internal.pending');
   const id = nonce();
-  const trace_id = 'tr_in_' + id + '_' + digest([id, item]).slice(0, 32);
+  const trace_id = internalTraceId(id, item);
   return put(dir, { ...item, trace_id }, INTERNAL_PENDING_FILE, '.internal-pending-' + id + '.jsonl');
 }
 
@@ -85,11 +85,13 @@ function checkItem(item) {
       || (item.withGist !== undefined && typeof item.withGist !== 'boolean')
       || (item.text_hash !== undefined && !validTextHash(item.text_hash))
       || (item.kind !== undefined && typeof item.kind !== 'string')
-      || (item.judgmentSource && typeof item.judgmentSource.id !== 'string')) fail();
+      || (item.judgmentSource && typeof item.judgmentSource.id !== 'string')
+      || (Object.hasOwn(item, 'judgmentVersion') && (!validTextHash(item.judgmentVersion) || !item.judgmentSource?.id ||
+        !item.trace_id || item.kind !== 'memory_judge.deep_reflection' || item.privacy_domain !== 'private_self'))) fail();
   if (item.trace_id !== undefined) {
     const { trace_id, ...rest } = item;
     const match = /^tr_in_([a-f0-9]{32})_([a-f0-9]{32})$/.exec(trace_id);
-    if (!match || digest([match[1], rest]).slice(0, 32) !== match[2]) fail();
+    if (!match || internalTraceId(match[1], rest) !== trace_id) fail();
   }
 }
 

@@ -13,7 +13,28 @@
  *   3. 严禁把模型厂商思维链（CoT / reasoning / thinking）写入任何底片层。
  */
 
-export const TAPE_SCHEMA_VERSION = '1.5';
+import { hash } from 'node:crypto';
+import { accountKey, accountScopeOf, accountTagsAgree } from './qq-account-scope.js';
+import { SECRET_TOKEN_RE, SENSITIVE_RE } from './sensitive.js';
+
+export const TAPE_SCHEMA_VERSION = '1.7';
+// 日常编码与离线恢复必须按同一规则从收件生成向量文字。恢复工具无需加载模型或网络模块。
+/** 向量记忆比日志更敏感：入库前最少去掉密钥形状、手机号和长串。 */
+export function redactVectorText(text, { maxChars = 1200 } = {}) {
+  let s = String(text ?? '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+    .replace(/\r\n?/g, '\n');
+  s = s.replace(/\b(token|password|passwd|secret|api[_-]?key|cookie|authorization|bearer)\b\s*[:=：]\s*[^\s，。；]+/gi, '$1=[已隐藏]');
+  s = s.replace(/(密码|口令|密钥|令牌|验证码)\s*(?:是|为|[:=：])\s*[^\s，。；]+/g, '$1=[已隐藏]');
+  s = s.replace(/\b(?:sk|ghp|gho|xoxb|xoxp)[-_][A-Za-z0-9_-]{8,}\b/g, '[令牌已隐藏]');
+  s = s.replace(/\b1[3-9]\d{9}\b/g, '[手机号已隐藏]');
+  s = s.replace(/\b[A-Za-z0-9+/_-]{32,}={0,2}\b/g, '[长串已隐藏]');
+  const trimmed = s.trim();
+  return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars)}…` : trimmed;
+}
+
+export const PRIVATE_LETTER_LIMIT = 40000;
+export const letterHash = text => 'sha256:' + hash('sha256', text);
 export const INBOX_ARCHIVE_DIR = 'inbox-archive';
 export const RECALLED_MESSAGES_FILE = 'recalled-messages.jsonl';
 export const INTERNAL_PENDING_FILE = '.internal-pending.jsonl';
@@ -169,6 +190,16 @@ export const TAPE_FIELDS = Object.freeze({
     privacyDomain: 'shared_with_owner', purgeStrategy: 'content_hash_and_derived_fragments',
     note: '脱敏后的消息原文（按正文哈希与碎片哈希接入真删屏障）',
   },
+  'inbox.truncationUnknown': {
+    layer: 'inbox', field: 'truncationUnknown', containsUserText: false,
+    privacyDomain: 'metadata', purgeStrategy: 'non_identifying_metadata',
+    note: '入站前已有缺段或完整性未核。仅留收件，不作完整发言。',
+  },
+  'inbox.letter_hash': {
+    layer: 'inbox', field: 'letter_hash', containsUserText: false,
+    privacyDomain: 'metadata', purgeStrategy: 'content_hash_and_derived_fragments',
+    note: '新格式超长私聊正文的完整性校验，随收件原行删除。不是身份或授权凭据。',
+  },
   'inbox.original_text_hash': {
     layer: 'inbox', field: 'original_text_hash', containsUserText: false,
     privacyDomain: 'metadata', purgeStrategy: 'content_hash_and_derived_fragments',
@@ -209,6 +240,11 @@ export const TAPE_FIELDS = Object.freeze({
     privacyDomain: 'metadata', purgeStrategy: 'recall_visibility_gate',
     note: '被撤回消息的 message_id',
   },
+  'inbox.recallSide': {
+    layer: 'inbox', field: 'recallSide', containsUserText: false,
+    privacyDomain: 'metadata', purgeStrategy: 'recall_visibility_gate',
+    note: '独立撤回通知的明示方向。未核正文时只保护窗口编号，不授予整句证据。',
+  },
   'inbox.recalledAt': {
     layer: 'inbox', field: 'recalledAt', containsUserText: false,
     privacyDomain: 'metadata', purgeStrategy: 'recall_visibility_gate',
@@ -218,6 +254,21 @@ export const TAPE_FIELDS = Object.freeze({
     layer: 'inbox', field: 'recalledTextHash', containsUserText: false,
     privacyDomain: 'metadata', purgeStrategy: 'recall_visibility_gate',
     note: '被撤回消息的正文 sha256 哈希（不存原文）',
+  },
+  'inbox.segmentOrder': {
+    layer: 'inbox', field: 'segmentOrder', containsUserText: false,
+    privacyDomain: 'metadata', purgeStrategy: 'content_hash_and_derived_fragments',
+    note: '本条混合气泡的原始段序，仅固定类别。不是已查看或已听见的证明。',
+  },
+  'inbox.segmentEnds': {
+    layer: 'inbox', field: 'segmentEnds', containsUserText: false,
+    privacyDomain: 'metadata', purgeStrategy: 'content_hash_and_derived_fragments',
+    note: '混合气泡自身正文中逐段 UTF-16 右开终点，缺失时不猜位置。',
+  },
+  'inbox.segmentOrderIncomplete': {
+    layer: 'inbox', field: 'segmentOrderIncomplete', containsUserText: false,
+    privacyDomain: 'metadata', purgeStrategy: 'non_identifying_metadata',
+    note: '超出段数上限或结构不完整，不能当成完整顺序。',
   },
   'inbox.media': {
     layer: 'inbox', field: 'media', containsUserText: false,
@@ -309,6 +360,11 @@ export const TAPE_FIELDS = Object.freeze({
     privacyDomain: 'private_self', purgeStrategy: 'id_barrier_and_recall_gate',
     note: '判断摘录所依赖的记忆编号、逐句编号和正文摘要。新记录另存卡片署名类别和来源校验值，不复制姓名或原文',
   },
+  'trace_provenance.judgment_version': {
+    layer: 'trace_provenance', field: 'judgment_version', containsUserText: false,
+    privacyDomain: 'private_self', purgeStrategy: 'id_barrier_and_recall_gate',
+    note: '深思对应的完整判断版、摘录来处及深思文字的校验值，依托 judgment_source 同步收起',
+  },
   'trace_provenance.parent_id': {
     layer: 'trace_provenance', field: 'parent_id', containsUserText: false,
     privacyDomain: 'metadata', purgeStrategy: 'id_barrier_and_recall_gate',
@@ -398,6 +454,19 @@ export function inboxAuthor(row) {
   return row?.isOwner === true ? 'owner' : 'unknown';
 }
 
+// 只对仍有原始收件结构的记录核发件号。已压成对话回合的旧暂存不含号码，
+// 不准给它补签，也不要把正常的简化暂存误判成刚收到的缺件消息。
+export function receivedAuthor(row) {
+  const role = inboxAuthor(row);
+  if ((role !== 'self' && role !== 'owner') || (row?.platform ?? 'qq') !== 'qq' || !inboxPrivate(row)) return role;
+  const scope = accountScopeOf(row);
+  if (!scope) return role;
+  if (!accountTagsAgree(row, scope)) return 'conflict';
+  const sender = accountKey(row.senderId);
+  if (role === 'self') return sender === scope ? role : 'conflict';
+  return sender && sender !== scope && row.conversationKey === 'private:' + row.senderId ? role : 'conflict';
+}
+
 // 旧记录不一定有 kind。至少要有一项私聊依据，群号或明确的否定优先。
 export function inboxPrivate(row) {
   const key = String(row?.conversationKey ?? '').trim();
@@ -475,11 +544,22 @@ export function cardSendLabel(row) {
 // 在复制字段、裁剪正文等有损变换前检查。只有普通消息可进入日常记忆。
 export function rawOnlyMessage(item) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return true;
+  if (Object.hasOwn(item, 'truncationUnknown') && item.truncationUnknown !== false) return true;
+  // 在截成卡片或原迹前检查新格式，不能把损坏的长信降级成正常节选。
+  if (Object.hasOwn(item, 'letter_hash') && (typeof item.text !== 'string' || item.text.length <= 4000 ||
+      item.text.length > PRIVATE_LETTER_LIMIT || !item.text.isWellFormed() || item.original_text_hash !== undefined ||
+      item.letter_hash !== letterHash(item.text))) return true;
   const domain = explicitInboxDomain(item);
   if (Object.hasOwn(item, 'qqSend') && (!validQqSend(item) || item.qqSend.via === 'legacy')) return true;
   return Boolean((item.eventKind && item.eventKind !== 'message') || held(item)
-    || item.recalledAt || item.recalled_at || item.recalledMessageId || item.recalled_message_id
+    || item.recalledAt || item.recalled_at || item.recalledMessageId || item.recalled_message_id || Object.hasOwn(item, 'recallSide')
     || (domain && domain !== 'shared_with_owner') || /^\s*\[撤回消息\]/.test(item.text ?? ''));
+}
+
+// 缺段的主人原件可以展示有缺口的预览，但不产出完整原话。其余限制逐项照常核验。
+export function restrictedInboxMessage(item) {
+  return rawOnlyMessage(item?.truncationUnknown === true && !Array.isArray(item)
+    ? { ...item, truncationUnknown: false } : item);
 }
 
 /**
@@ -487,7 +567,7 @@ export function rawOnlyMessage(item) {
  *   - 凡群聊（kind === 'group'）、非私聊（private === false）或既非主人也非她本人的发言，
  *     一律归为 `external_third_party`（外域，不得默认混入她的训练/导出底片）；
  *   - 显式标记 `private_self` 的保留为 `private_self`；
- *   - 主人与她本人的私聊（含历史改昵称的旧记录，以 isOwner / isSelf 布尔为准）归为 `shared_with_owner`。
+ *   - 主人与她本人的私聊（含改昵称的旧记录，有登录范围的原件另核发件号）归为 `shared_with_owner`。
  */
 export function tapePrivacyDomainOf(record) {
   if (!record || typeof record !== 'object') return 'external_third_party';
@@ -496,7 +576,7 @@ export function tapePrivacyDomainOf(record) {
   if (domain === 'private_self' || domain === 'external_third_party') return domain;
   if (domain === 'metadata' && record.eventKind !== 'recall') return 'external_third_party';
   if (record.eventKind === 'recall') return 'metadata';
-  const author = inboxAuthor(record);
+  const author = receivedAuthor(record);
   if (author === 'owner' || author === 'self') return 'shared_with_owner';
   return 'external_third_party';
 }
@@ -512,6 +592,7 @@ export function filterOwnerShareableTape(records) {
     const domain = tapePrivacyDomainOf(rec);
     const notice = domain === 'metadata' && !held(rec) && (!rec.text || rec.text === '[撤回消息]');
     if (notice || (domain === 'shared_with_owner' && !held(rec)
+      && (!Object.hasOwn(rec, 'truncationUnknown') || rec.truncationUnknown === false)
       && (rec.eventKind === 'poke' || rec.eventKind === 'media_only' || !rawOnlyMessage(rec)))) {
       kept.push(rec);
     } else {
@@ -543,6 +624,46 @@ export function validateTapeFieldsRegistry() {
     }
   }
   return { ok: errors.length === 0, errors };
+}
+
+// 主动查证与撤回后的临时限读共用“完整原件”的底线。查证若明确知道旧账号，
+// 仍可核无账号的旧原件；按编号补核不得借用这一例外或媒体豁免。
+
+const evidenceFields = registeredFieldsForLayer('inbox');
+const secret = new RegExp(SECRET_TOKEN_RE.source);
+export const validRecallSide = side => typeof side === 'string' && /^(?:peer|self)(?:_unverified)?$/.test(side);
+export const validInboxAccount = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+export const inboxMessageNumber = value => (typeof value === 'string' || Number.isSafeInteger(value)) &&
+  /^-?[1-9]\d{0,15}$/.test(String(value)) && Number.isSafeInteger(Number(value)) ? String(value) : '';
+export const inboxMediaLabel = /\[(?:图片|表情|转发消息|拍一拍|媒体|语音|动画表情|商城表情|视频|文件)[^\]\n]{0,40}\]/u;
+
+function complete(row, omittedMedia = false) {
+  const { text } = row;
+  if (typeof text !== 'string' || !text.trim() || text.length > PRIVATE_LETTER_LIMIT || !text.isWellFormed() ||
+      text.includes('\ufffd') || SENSITIVE_RE.test(text) || secret.test(text)) return false;
+  if (text.length > 4000 || row.letter_hash !== undefined) {
+    if (text.length <= 4000 || row.private !== true || row.kind !== 'private' || row.isSelf !== false ||
+        row.isOwner !== true || !validInboxAccount(row.qqScope) || !inboxMessageNumber(row.messageId) ||
+        !Object.hasOwn(row, 'letter_hash')) return false; // rawOnlyMessage 已核正文摘要
+  }
+  // 旧写者有时只留下省略号。保守放弃长尾不明、含脱敏占位或媒体代称的收件。
+  if (/[【\[]\s*(?:引用|回复|节选|CQ:reply)|^\s*>/imu.test(text)) return false;
+  return !/^\s*\/|\*{3}|\[[^\]\n]{0,20}已隐藏\]|（链接已省略）/u.test(text) &&
+    (omittedMedia || !inboxMediaLabel.test(text)) &&
+    !(text.length >= 100 && text.trimEnd().endsWith('…'));
+}
+
+export function eligibleInboxText(row, peer, account, originalAccount, senderOf, omittedMedia = false) {
+  if (row.platform !== 'qq' || (row.kind !== undefined && row.kind !== 'private') ||
+      (row.private !== undefined && row.private !== true) || row.groupName || row.media !== undefined ||
+      row.segmentOrder !== undefined || row.segmentOrderIncomplete !== undefined ||
+      (row.eventKind !== undefined && row.eventKind !== 'message') || row.original_text_hash !== undefined ||
+      Object.keys(row).some(k => !evidenceFields.has(k)) || rawOnlyMessage(row) ||
+      tapePrivacyDomainOf(row) !== 'shared_with_owner' || !complete(row, omittedMedia)) return false;
+  if (row.qqScope === undefined ? account !== originalAccount : row.qqScope !== account) return false;
+  const sender = senderOf(row.senderId);
+  if (!sender || typeof row.isSelf !== 'boolean' || row.isOwner !== !row.isSelf) return false;
+  return inboxAuthor(row) === 'self' ? sender === account : String(row.senderId) === peer;
 }
 
 // 字段之间互斥。旧版保留其他载体的单一编号，新版多项只收网关核过格式的字符串。

@@ -11,7 +11,7 @@
  *   shield / unshield   收起（不再自己冒出来、不参与联想）/ 放回来
  *   pin / unpin         设成不会忘的锚点（不被衰减和容量挤掉）/ 取消
  *   cool / warm         放进冷层（平时存在感低，线索够准时仍能想起）/ 唤回
- *   purge               真删：不可逆，换备份也不会回来。必须 confirm_irreversible: true，
+ *   purge               真删屏障不可逆。恢复仍需带最新屏障，原件和其他副本可能仍在。必须 confirm_irreversible: true，
  *                       没确认就只给「删了会怎样」的预览，不写任何东西。
  *   inspect             只读：现在的四个状态 + 改过的历史
  */
@@ -20,17 +20,18 @@ import path from 'node:path';
 
 import {
   DEFAULT_VISIBILITY_CONTEXT, appendPurgeBarrier, appendSovereigntyEvent, createVisibilityGate, isPurged, isRecalled, verifiedDialogueKeys, loadSovereigntyForMemoryDir,
-  attachClippedSources, clippedSourceHash, messageKeysOf, readJsonlWithWarnings, sovereigntyPathsFor, sovereigntyVersion, inboxVersion, visibilityStateCurrent,
+  attachClippedSources, clippedSourceHash, inboxPurgeChecks, messageKeysOf, readJsonlWithWarnings, sovereigntyPathsFor, sovereigntyVersion, inboxVersion, visibilityStateCurrent,
 } from './memory-sovereignty.js';
 import { computeTextHash, readTracesWithIntegrityCheck, recordBodyText, validTextHash } from './memory-trace.js';
 import { dialogueReceipts, verifiedOldTurns } from './memory-inbox.js';
 import { INBOX_ARCHIVE_DIR } from './memory-tape-fields.js';
 import { sourceVersion } from './memory-source-cache.js';
-import { matchBeliefs, soulNotesPaths } from './soul-notes.mjs';
+import { withMemoryWriterLock } from './memory-consolidate.js';
+import { matchBeliefs, prepareNoteViewRefresh, soulNotesPaths } from './soul-notes.mjs';
 import { GISTS_FILE, beliefQuotes, quotedEvidence, boundedSearchText, drillDownGist, formatGistDrilldown, gistCursorVersion, readGists, searchGistsAt, findQuoteLocations } from './memory-gist.js';
 import { CONFLICT_BUFFER_FILE, readConflicts } from './memory-conflict-buffer.js';
 import { legacyViewMatches, readJudgmentHistory, unknownJudgmentIds } from './memory-judgments.js';
-import { readFullArchiveReport, readRecordedRange, readRecordedView, renderSearchBlock, searchMemories } from './memory-search.js';
+import { readFullArchiveReport, readRecordedRange, readRecordedView, readReflectedView, renderSearchBlock, searchMemories } from './memory-search.js';
 import { formatRecordedView } from './memory-view-chain.js';
 import { CONCEPTS_FILE, conceptAsRecord, readConcepts } from './memory-concepts.js';
 
@@ -192,6 +193,7 @@ function previewText(p) {
     `- 它在 ${p.where.join(' / ')} 里都会立刻看不见，检索、联想、注入、梗概穿透都翻不到，连你自己解封也翻不到；`,
     `- 与它关联的 ${p.judgments} 条看法跟着一起不可见；有 ${p.gists} 条梗概指向它${p.gistsLeftEmpty ? `（其中 ${p.gistsLeftEmpty} 条只靠它，会整条消失）` : ''}；`,
     `- 它现在${p.pinned ? '是置顶的锚点' : '没置顶'}${p.shielded ? '、已经收起来了' : ''}${p.temperature === 'cold' ? '、在冷层' : ''}；`,
+    '- 会登记不可撤回的屏障，原件和旧副本可能仍在。相同整句和关联片段可能一起受限。明确引文可能暂停显示，保留原版。旧账、手改页与换词复述须另核。',
     '- 恢复旧备份时要一并带上最新真删屏障。只想让它别自己冒出来的话，用 shield 就够了（随时能放回来）。',
     '确定要删：再调一次，带上 confirm_irreversible: true。',
   ].join('\n');
@@ -222,6 +224,9 @@ export function runMemorySovereignty({ memoryDir, action, id, reason = '', confi
   if (!dir) return { ok: false, executed: false, text: '找不到记忆目录。' };
   if (!SOVEREIGNTY_ACTIONS.includes(act)) return { ok: false, executed: false, text: `不认识的动作：${act || '(空)'}。可以用：${SOVEREIGNTY_ACTIONS.join(' / ')}` };
   if (!target) return { ok: false, executed: false, text: '要给记忆 id（mem_… 或 tr_…，检索结果和认领列表里都有）。' };
+  // 手记编号有专属的逐版核对。旧卡或导入件碰巧占用同号时不能代它放回、真删或显示原件。
+  if (target.startsWith('bel_')) return { ok: false, executed: false,
+    text: '没有核实这条手记是否存在或已收起。相信手记请用 soul_note，section=beliefs。list 看当前条目，shielded 看可核实的收起清单。用完整 id 和 shield 或 unshield 单独预览。' };
 
   const paths = sovereigntyPathsFor(dir);
   const state = loadSovereigntyForMemoryDir(dir);
@@ -232,8 +237,8 @@ export function runMemorySovereignty({ memoryDir, action, id, reason = '', confi
   // 旧档案可能仍有原件。先查请求 ID 和完整记录（包括逐句 ref、哈希），再决定能否拼接任何正文或理由。
   const purged = isPurged({ id: target }, state) || isPurged(found.record, state);
   if (purged) {
-    if (act === 'inspect') return { ok: true, executed: false, state: { purged: true }, text: '这条记忆已真删。' };
-    return { ok: false, executed: false, text: '这条已经真删了，没有什么能再改的。' };
+    if (act === 'inspect') return { ok: true, executed: false, state: { purged: true }, text: '这条记忆已真删，屏障已生效。原件、阅读页和已有副本仍需另行核对。' };
+    return { ok: false, executed: false, text: '这条已经真删了。请核对阅读页和已有副本，不要重复提交。' };
   }
 
   // 部分旧拼接含已删片段时仍保留原件。能看状态不能绕过读权限带回原文或曾写的理由。
@@ -241,17 +246,20 @@ export function runMemorySovereignty({ memoryDir, action, id, reason = '', confi
   const direct = state.targets.get(target)?.shielded === true;
   const context = { channel: 'internal', origin: direct ? 'her_explicit_unseal' : 'system' };
   const withheld = isRecalled(found.record, state) || (found.found && !createVisibilityGate(state).isVisible(found.record, context));
+  const scope = target.startsWith('tr_')
+    ? '这里只核这条原迹本身。相关相信手记的收放请另用 soul_note 的 beliefs 核对。' : '';
   const shown = withheld ? { ...found, text: '含不可见片段，已省略原文' } : found;
   if (act === 'inspect') {
     const now = targetState(state, target);
     if (withheld) return { ok: true, executed: false, state: { ...now, purged: false },
-      text: `${shown.text}。${now.pinned ? '已置顶' : '未置顶'}，${now.shielded ? '已收起' : '未收起'}。` };
+      text: `${shown.text}。${now.pinned ? '已置顶' : '未置顶'}，${now.shielded ? '已收起' : '未收起'}。${scope}` };
     const { events, barriers } = historyFor(dir, target);
     if (!visibilityStateCurrent(state, dir)) return retry;
     const lines = [
       `「${found.found ? clip(found.text, 40) : target}」${found.found ? `（在 ${found.where.join(' / ')}）` : '（没找到原文）'}`,
       `现在：${now.pinned ? '置顶' : '没置顶'} · ${now.shielded ? '收起来了' : '没收起来'} · ${now.temperature === 'cold' ? '冷层' : '热态'}`,
     ];
+    if (scope) lines.push(scope);
     if (events.length || barriers.length) {
       lines.push('改过：');
       for (const e of events) lines.push(`- ${String(e.at).slice(0, 16).replace('T', ' ')} ${OP_LABEL[e.op]?.(e.value) ?? e.op}${e.reason ? `（${e.reason}）` : ''}`);
@@ -280,11 +288,32 @@ export function runMemorySovereignty({ memoryDir, action, id, reason = '', confi
   if (!visibilityStateCurrent(state, dir)) return retry;
   switch (act) {
     case 'shield':
-      event('set_shield', true);
-      return { ok: true, executed: true, text: `收起来了：「${excerpt}」。它不会再自己冒出来、也不参与联想；想看时 memory_search 带 include_shielded: true，想放回来用 unshield。` };
-    case 'unshield':
-      event('set_shield', false);
-      return { ok: true, executed: true, text: `放回来了：「${excerpt}」。` };
+    case 'unshield': {
+      const shield = act === 'shield';
+      // 与主动联系实际交付共用这本册子的写锁。确认真删仍先写屏障，不能被阅读页拖住。
+      let writing = false;
+      const uncertain = { ok: false, executed: false, uncertain: true, code: 'memory_shield_unconfirmed',
+        text: '收放结果尚未核实。先用 inspect 核对这个编号和改动记录，不要直接重试。' };
+      try {
+        const locked = withMemoryWriterLock(dir, () => {
+          if (!visibilityStateCurrent(state, dir)) return retry;
+          writing = true;
+          const entry = event('set_shield', shield);
+          const next = loadSovereigntyForMemoryDir(dir);
+          if (next.warnings.length || targetState(next, target).shielded !== shield ||
+              historyFor(dir, target).events.at(-1)?.event_id !== entry.event_id ||
+              !visibilityStateCurrent(next, dir)) return uncertain;
+          return { ok: true, executed: true, text: (shield
+            ? '收起来了：「' + excerpt + '」。这条记忆不再自己冒出来或参与联想。其他独立记录要分别处理。想看时 memory_search 带 include_shielded: true，想放回来用 unshield。'
+            : '放回来了：「' + excerpt + '」。只解除了这个编号的收起，其他限制仍有效。') + scope };
+        }, { owner: 'memory.shield' });
+        if (locked.acquired) return locked.result;
+        return { ok: false, executed: false, code: 'memory_shield_busy', text: '本册正在整理或递交上一稿，本次未更改。稍后再核对并决定。' };
+      } catch {
+        if (writing) return uncertain;
+        return { ok: false, executed: false, code: 'memory_shield_unavailable', text: '暂时无法独占此册，未更改。请核对本机存储状态。' };
+      }
+    }
     case 'pin':
       event('set_pin', true);
       return { ok: true, executed: true, text: `置顶了：「${excerpt}」。它不会因为时间或容量被挤掉。（置顶只管「不忘」，收起来的照样不会自己冒出来。）` };
@@ -307,14 +336,71 @@ export function runMemorySovereignty({ memoryDir, action, id, reason = '', confi
       const hash = validTextHash(main) ? main : computeTextHash(found.text);
       if (!hash) return { ok: false, executed: false, text: '这条记忆没有正文，算不出内容指纹，没删。' };
       if (!visibilityStateCurrent(state, dir)) return retry;
-      appendPurgeBarrier(paths.purgeBarriersPath, { origin: HER, target_id: target, target_content_hash: hash,
-        ...(keys.length && { message_keys: keys }), ...(hashes.length && { source_hashes: hashes }), continuity_checked: true });
+      // 只标明本次核到的主项整句。旧账、节选、拼合消息和额外片段不推断。
+      const refs = Array.isArray(source.messageRefs) ? source.messageRefs : [];
+      // 一问一答同卡时只认有本条完整凭据的第一句，后录答句不借用它的标记。
+      const paired = source.source === 'qq-owner' && source.botReply && source.text === found.text &&
+        refs.length >= 2 && refs[0]?.text_hash === hash;
+      const whole = /^(mem_|tr_)/.test(target) && !hashes.length && !clipped.length &&
+        !source.truncated && !source.payload?.truncated && !source.original_text_hash &&
+        !source.mergedFrom?.length && !source.payload?.turns?.length &&
+        (source.messageRefs == null || Array.isArray(source.messageRefs)) &&
+        (paired || (!source.botReply && refs.length < 2)) &&
+        (!refs.length || (refs[0]?.text_hash === hash && !refs[0].truncated && !refs[0].original_text_hash)) &&
+        (!source.text_hash || source.text_hash === hash) && hash === computeTextHash(found.text) &&
+        [...found.text.normalize('NFC').trim()].length >= 8;
+      // 合并卡的卡面原文和其中每句来信是两回事。只登记这次选择的卡面全文。
+      // 混有答句、节选或拆分来源的指纹不能给其中某一人的话补上整句标记。
+      const assembled = /^mem_/.test(target) && source.id === target && source.text === found.text &&
+        Array.isArray(source.mergedFrom) && source.mergedFrom.length > 0 &&
+        source.mergedFrom.every(k => typeof k === 'string' && k.trim() && k !== target) &&
+        !hashes.length && !clipped.length && !source.botReply && !source.payload?.turns?.length &&
+        !source.truncated && !source.payload?.truncated && !source.original_text_hash &&
+        (source.messageRefs == null || (Array.isArray(source.messageRefs) && refs.every(ref =>
+          validTextHash(ref?.text_hash) && !ref.truncated && !ref.original_text_hash))) &&
+        (!source.text_hash || source.text_hash === hash) && hash === computeTextHash(found.text) &&
+        [...found.text.normalize('NFC').trim()].length >= 8;
+      let refresh, viewPending = false, fragmentsPending = false;
+      try { refresh = prepareNoteViewRefresh(dir); } catch { viewPending = true; }
+      if (!visibilityStateCurrent(state, dir)) return retry;
+      const checks = inboxPurgeChecks(source, keys, state);
+      let writeUncertain = false;
+      try {
+        appendPurgeBarrier(paths.purgeBarriersPath, { origin: HER, target_id: target, target_content_hash: hash,
+          ...(whole && { whole_note_text_v1: true }),
+          ...(assembled && { assembled_note_text_v1: true }),
+          ...(checks.length && { inbox_checks_v1: checks }),
+          ...(keys.length && { message_keys: keys }), ...(hashes.length && { source_hashes: hashes }), continuity_checked: true });
+      } catch {
+        // 可能写完后才报错。只以同一条屏障的回读为准，不回显私密原文和路径。
+        const seen = loadSovereigntyForMemoryDir(dir);
+        if (seen.warnings.length || !seen.barriers.some(row => row.target_id === target && row.target_content_hash === hash)) {
+          return { ok: false, executed: false, uncertain: true,
+            text: '写锁占用或存储异常，未能确认真删屏障是否写齐。请稍后先核对状态、原件和阅读页，不要直接重试。' };
+        }
+        writeUncertain = true;
+      }
       // 2026-12-06：同一句话在别处的「碎片」（向量条目 / inbox 单条消息 / 事实层那一行）正文和它不完全一样，
       // 只靠一个哈希拦不住。趁现在还拿得到原文，把这些碎片的哈希也写进屏障（只存哈希，不存原文）。
-      for (const extra of derivedTextHashes(dir, found.text, hash, clipped)) {
-        appendPurgeBarrier(paths.purgeBarriersPath, { origin: HER, target_id: target, target_content_hash: extra, continuity_checked: true });
+      try {
+        for (const extra of derivedTextHashes(dir, found.text, hash, clipped)) {
+          appendPurgeBarrier(paths.purgeBarriersPath, { origin: HER, target_id: target, target_content_hash: extra, continuity_checked: true });
+        }
+      } catch { fragmentsPending = true; }
+      if (refresh) {
+        try {
+          const result = withMemoryWriterLock(dir, refresh, { owner: 'purge.note.views' });
+          viewPending = !result.acquired || !result.result;
+        } catch { viewPending = true; }
       }
-      return { ok: true, executed: true, text: `真删屏障已记录，日常检索和显式解封都会拦下这条记忆。恢复旧备份也要带上最新屏障。${preview.judgments ? `你对它的 ${preview.judgments} 条看法也一起不可见了。` : ''}` };
+      return { ok: true, executed: true, ...(writeUncertain && { writeUncertain }), ...(viewPending && { viewPending }), ...(fragmentsPending && { fragmentsPending }),
+        text: '真删屏障已记录，检索和显式解封都会拦下这条记忆。原件和旧副本可能仍在，恢复时要带上最新屏障。'
+          + (assembled ? '手记中与合并卡全文一致的引文暂缓展示。各条来信及原版手记仍需另核。'
+            : whole ? '手记里的完整引文可能暂缓展示，原版仍需另核。' : '独立手记里的引用请另行核对。')
+          + (preview.judgments ? '关联看法也受此限制。' : '')
+          + (writeUncertain ? '主屏障可回读，但写入曾报错，仍须核对磁盘。' : '')
+          + (fragmentsPending ? '关联片段未全部确认。请先核对屏障和原件。' : '')
+          + (viewPending ? '本机阅读页未能全部核实，可能还有旧内容。先别分享，请核对原册、页面和可能留下的 .待核 文件，不要重复删除。' : '') };
     }
     default:
       return { ok: false, executed: false, text: `不认识的动作：${act}` };
@@ -349,7 +435,8 @@ function beliefLines({ current, field, earlier }) {
   const version = (when, e, hit) => {
     const who = when + ' v' + e.version + ' · ' + status[e.status] +
       (e.updatedAt ? ' · ' + new Date(e.updatedAt).toISOString() : ' · 未记时间');
-    const header = who + (hit ? ' · 在' + labels[hit] + '命中' : ' · 只在早版命中，适用范围另核');
+    const header = who + (hit === 'cue' ? ' · 仅命中当版重想词，不能据此认定条件已满足' :
+      hit ? ' · 在' + labels[hit] + '命中' : ' · 只在早版命中，适用范围另核');
     const fields = [
       quotedEvidence(e.text),
       e.why && (e.why_origin ? '旧理由，是否仍用待核 ' : '理由 ') + quotedEvidence(e.why),
@@ -380,10 +467,10 @@ export function compareBeliefs({ memoryDir: dir, key, account, originalAccount, 
     if (before[0].includes('unreadable') || state.warnings.length) return retry();
     const page = cursor ? Number(cursor.split('.')[1]) : 0;
     const code = n => 'bc1.' + n + '.' + computeTextHash(JSON.stringify([
-      dir, key, account, originalAccount, before, topic, n,
+      'belief-topic-v2', dir, key, account, originalAccount, before, topic, n,
     ])).slice(-24);
     if (cursor && cursor !== code(page)) return fail('BELIEF_PAGE_CHANGED', '这次的材料或页码已变。', '请省略 belief_cursor 从头核对。');
-    const book = matchBeliefs(root, topic);
+    const book = matchBeliefs(root, topic, { includeQuestions: account === originalAccount });
     if (!book) return retry();
     const speech = beliefQuotes({ ...paths, sovereigntyState: state, key, account, originalAccount, topic, page });
     if (!speech) return retry();
@@ -431,6 +518,10 @@ export function memorySearchTool({
   if (view_at !== undefined) {
     if (String(gist_id ?? '').trim()) return '回看判断和展开梗概不能同时进行。请只传记忆编号与版次或时间。';
     const target = typeof query === 'string' ? query.trim() : '';
+    if (view_at === 'reflection') {
+      const result = readReflectedView(dir, target, context);
+      return result ? formatRecordedView(result.view, { unsealed: true, maxChars }) : fit('无法核实这段深思对应的当次判断。');
+    }
     if (view_at && typeof view_at === 'object') {
       const page = readRecordedRange(dir, target, view_at, context, maxChars);
       return page?.text ?? fit('无法核实这段判断。请用完整的 mem_ 编号，起止都填版次或都填带时区的时刻。续读失败请从本段开头重查。');

@@ -18,8 +18,7 @@
  *   · 查询期：返回前再过一次 VisibilityGate。
  * 索引始终按最严的 external + system 构建（它是可重建的派生物，宁可少收不可多收）。
  */
-import { hadJudgmentJournal, herScore, judgmentFields, judgmentReviewKey, promptJudgmentProjection } from './memory-judgments.js';
-import { sourceFits } from './autobiography/source.mjs';
+import { hadJudgmentJournal, herScore, judgmentApplies, judgmentFields, judgmentReviewKey, promptJudgmentProjection } from './memory-judgments.js';
 import { sourceVersion } from './memory-source-cache.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -73,7 +72,7 @@ export function openAnalysisIndex(file) {
 /** 把一条记忆 + 她的判断拼成索引行。 */
 export function analysisRow(record, judgment = null) {
   const id = String(record?.id ?? judgment?.id ?? '').trim();
-  if (!id || !sourceFits(record, judgment)) return null;
+  if (!id || !judgmentApplies(record, judgment)) return null;
   const view = judgment ? judgmentFields(judgment) : record;
   const why = String(view?.herNote ?? '').trim();
   const text = `${record?.text ?? ''} ${record?.botReply ?? ''}`.trim();
