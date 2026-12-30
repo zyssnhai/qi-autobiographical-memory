@@ -18,6 +18,7 @@
  *   · 热卡 JSON 按 mtime+size 缓存，平时每轮只是一次检索。
  */
 import { hotOwnerTurns } from './memory-card.js';
+import { moodCongruence, recallStateTags } from './memory-phenomenology.js';
 import { openPromptView } from './memory-prompt-view.js';
 import path from 'node:path';
 
@@ -312,7 +313,9 @@ function keywordList(text) {
     .split(/[\s，。！？、；：“”‘’（）《》【】,.!?;:'"()[\]~…—·]+|[的了吗呢吧啊呀嘛么哦噢喔哈啦哟我你他她它们这那哪是在有和与跟就都也还又很太挺真把被给让对不没别要会能可想说看记得知道觉得好一个些点下去吃]+/u)
     .map((p) => p.trim())
     .filter((p) => p.length >= 2);
-  return [...new Set(parts)].slice(0, 6);
+  // “不开心”可查原词，不能只剩下“开心”。仍保留同一条消息里的其他主题。
+  const denied = s.match(/(?:不再|并不|并没有|没有|不太|不|没)(?:开心|高兴|快乐|喜欢|兴奋|想你|爱你|难过|伤心|害怕|生气|紧张|担心|焦虑)/gu) ?? [];
+  return [...new Set([...denied, ...parts.filter(part => !denied.some(d => d.endsWith(part)))])].slice(0, 6);
 }
 
 // 区分正文和署名。引用、旧档缺失或损坏的边界都不能拼出两个发言之间的词。
@@ -425,6 +428,8 @@ function collectPrompt({ memoryDir, query = '', hotText = '', hotView, now = Dat
   const priming = !phrase && ownerPrivateKey ? promptPriming(primingCache, seat, now) : null;
   const result = searchMemories({
     query: q, sovereigntyState, hotText, wholePhrase: Boolean(phrase),
+    // 关键词已经去掉“我、你、不”和引号。只能从未裁过的来信判断是否有同一人的情绪线索。
+    stateTags: [],
     card: activeCard,
     memoryDir,
     // 明确谈到往事才扩展到她亲自保留的私聊档案，仍共用原来的长尾名额、相关性门槛和冷却。
@@ -592,6 +597,25 @@ function collectPrompt({ memoryDir, query = '', hotText = '', hotView, now = Dat
     const body = formatRecallBody(t.text, { ...t, selfLabel: SELF_LABEL });
     if (!body) continue;
     candidates.push({ part: 'recall', trace: t, turns, key: traceKey(t), ms: RECALL_REFRACTORY_MS, prefix, body, suffix: '', preferred: clipN(120) });
+  }
+  // 两条路径（梗概和直接命中）汇齐后，在同样命中全部关键词的原迹之间解平手。
+  // 不扩大候选集，不抢明确查引文的位置。只认同一私聊中确有署名和原文的来信。
+  const state = aligned && !phrase && !named && !PAST_CUE_RE.test(full) ? recallStateTags(full) : [];
+  if (state.length && moodCongruence(state, state) > 0 && candidates.length > 1) {
+    const tied = [];
+    const texts = candidates.map(({ trace: t }) => traceContent(t));
+    for (const [i, fields] of texts.entries()) {
+      if (keywords.every(k => fields.some(text => foldQuery(text).includes(foldQuery(k))))) tied.push(i);
+    }
+    const ranked = tied.map(i => {
+      const item = candidates[i], row = view.byId?.get(item.trace.trace_id);
+      const same = row?.payload?.conversation_key === ownerPrivateKey && row.payload.qq_scope === account;
+      const match = same && texts[i].some((text, n) => item.turns?.[n] &&
+        item.trace.turnLayout[n].self === false && item.trace.turnLayout[n].attribution === 'owner' &&
+        keywords.every(k => foldQuery(text).includes(foldQuery(k))) && moodCongruence(state, recallStateTags(text)) > 0);
+      return { item, match: Boolean(match) };
+    }).sort((a, b) => Number(b.match) - Number(a.match));
+    tied.forEach((slot, i) => { candidates[slot] = ranked[i].item; });
   }
   // 2. 热卡注入块里没有的长尾旧事
   for (const hit of result.hits ?? []) {

@@ -1,4 +1,4 @@
-"""Assemble the offline story from the adjacent 0.44.0 distribution.
+"""Assemble the offline story from the adjacent 0.45.0 distribution.
 Run with Python 3.10+; no downloads or dependencies. Print a checksum.
 """
 import argparse
@@ -24,7 +24,7 @@ def load(path):
 def internal(core, name):
     src = load(core / name)
     if hashlib.sha256(src.encode()).hexdigest() != DIGESTS[name]:
-        raise ValueError(f"Unexpected {name} (expected 0.44.0, UTF-8, normalized LF)")
+        raise ValueError(f"Unexpected {name} (expected 0.45.0, UTF-8, normalized LF)")
     if name == "bookmarks.mjs":
         if src.count(IMPORT) != 1:
             raise ValueError("Unexpected imports")

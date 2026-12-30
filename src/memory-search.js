@@ -48,7 +48,7 @@ import { cardSendLabel, QQ_ORIGIN, reservedSideName } from './memory-tape-fields
 import { characterSourceStamp, deepTraceCode, mapLegacyArchiveRecord, readMemoryLines, readVersionedFile, recordBodyText, hearsayAttribution, qqReplyOrderUnknown, isCollectedMemory } from './memory-trace.js';
 import { CONFLICT_BUFFER_FILE, conflictPair, hearsayPrefix, matchesReceipt, pendingConflictsFor, readConflicts } from './memory-conflict-buffer.js';
 import { classifyWorkingSelfMode } from './memory-working-self.js';
-import { affectTags, fadedSalience, moodCongruence } from './memory-phenomenology.js';
+import { affectTags, recallStateTags, fadedSalience, moodCongruence } from './memory-phenomenology.js';
 import { CONFIRMED_FACT_SOURCES, readFactsChecked, visibleFactLines, wholeFactLines } from './memory-facts.js';
 import { factSourceFilters } from './memory-vector-gate.js';
 import { CHAPTERS_FILE, activeChapters, chapterForDay } from './memory-chapters.js';
@@ -141,6 +141,16 @@ function weightedHits(mask, weights) {
   return sum;
 }
 
+// 手动按主题检索时，整段的用词不能代表某一方的心情。保留独立标注的旧条目，
+// 但不把有歧义的用词重新解释成状态。私聊自动提示在可展示的发言中另外核对身份。
+function recordMood(row) {
+  const kind = row?.provenance?.source_type;
+  const text = row?.payload?.text;
+  if (kind === 'first_hand_internal') return recallStateTags(text);
+  if (kind !== 'first_hand_dialogue' || Array.isArray(row.payload?.turns)) return [];
+  return affectTags(text).length ? [] : row.phenomenology?.affect_tags;
+}
+
 // 梗概和原迹最多各展开三条。原迹仍先按词面排、再按情绪温和加权，同分时保持原有次序。
 function topInView(view, tokens, { exclude = null, stateTags = [] } = {}) {
   if (!tokens.length || !view?.bodies.length) return [];
@@ -167,7 +177,7 @@ function topInView(view, tokens, { exclude = null, stateTags = [] } = {}) {
     const weight = weightedHits(mask, weights);
     if (weight + 1e-9 < need * mean) continue;
     const base = weight / Math.sqrt(1 + view.bodies[index].length / 120);
-    const tags = stateTags.length && view.visible[index]?.phenomenology?.affect_tags;
+    const tags = stateTags.length && recordMood(view.visible[index]);
     const match = tags?.length ? moodCongruence(stateTags, tags) : 0;
     const score = base * (1 + STATE_MATCH_ALPHA * match);
     let i = 0;
@@ -1037,7 +1047,8 @@ export function searchMemories({
   out.workingSelf = { mode: policy.mode, reason: policy.reason };
   out.drift = [];
   // 专注态不看情绪（排错时不该因为心情去翻旧事）；其余用调用方给的，或从查询本身读
-  const state = policy.mode === 'focused' ? [] : (Array.isArray(stateTags) && stateTags.length ? stateTags.filter((t) => typeof t === 'string') : affectTags(q));
+  const state = policy.mode === 'focused' || wholePhrase ? []
+    : Array.isArray(stateTags) ? stateTags.filter(t => typeof t === 'string') : recallStateTags(q, { keywordInput: true });
   if (state.length) out.stateTags = state;
   const full = sources.includes('full');
   const keptOnly = !full && sources.includes('kept');

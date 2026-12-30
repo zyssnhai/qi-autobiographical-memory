@@ -2,6 +2,10 @@
 
 [返回项目首页](README.md)
 
+## 海边书店
+
+感谢 [firefly1office / then-later](https://github.com/firefly1office/then-later) 对“谁在体验、谁在评价”的区分。我们参考了 [emotion-intake](https://github.com/firefly1office/then-later/tree/75723f79103caddf9032ce3194d98f14f58f5416/packages/emotion-intake) 的思路，在栖原有的检索路径里独立实现，并用四段虚构记录验证。本版没有引入该项目的运行依赖或数据。
+
 ## 再分发前
 
 这里是「栖-自传体记忆系统」的源码仓库。`autobiography-darkroom` 是独立内核既有的包名，部分读本仍沿用“回忆暗房”。根包标有 `private: true`，用于防止误发到 npm。下载源码后即可按[复验指南](VERIFICATION.md)在本机运行。

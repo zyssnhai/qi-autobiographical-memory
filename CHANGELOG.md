@@ -1,5 +1,11 @@
 # 栖-自传体记忆系统 · 发布记录
 
+## 0.45.0 · 海边书店
+
+- 与 [0.44.0](https://github.com/zyssnhai/qi-autobiographical-memory/tree/v0.44.0) 比，`src/` 的 121 份中更新三份。`memory-phenomenology.js` 识别当前说话人的直接表述，`memory-recall-inject.js` 保留直接否定，`memory-search.js` 在排序时区分检索词和原话中的心情线索。
+- 新增[海边书店](examples/bookshop.html)和六项检查。对转述、疑问与否定保留反例。
+- 新增[本机信箱实验](experiments/README.md)，比较两种存放方式，并检查时间范围之外的重号。
+
 ## 0.44.0 · 谱子上的年份
 
 **这次改动集中在一个问题。明明能找到那句原话，为什么今天还该再想一次？**

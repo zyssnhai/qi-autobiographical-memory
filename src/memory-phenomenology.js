@@ -42,6 +42,42 @@ export function affectTags(text, { max = 3 } = {}) {
     .map(([tag]) => tag);
 }
 
+// 词表命中仍可用于查主题。给原迹排序时只取短句里的直接表达，不能把“她说我开心”
+// 或“我不喜欢”读成我的好心情。借鉴 then-later 0.51.0 的体验者与评价分离思路。
+// 不猜反义，不把“没有难过”推成“快乐”。多层引语、条件和问句只走字面检索。
+const DIRECT_FEELING = /^(?:今天|现在|此刻|这会儿|刚才)?(?:我(?:今天|现在|此刻|这会儿|刚才)?(?:觉得|感觉|心里)?)?(?:真的|特别|非常|超级|有点|有些|很|真|好|太|挺|真是|实在)?(开心|高兴|快乐|兴奋|难过|伤心|委屈|失落|遗憾|心酸|想哭|担心|害怕|紧张|焦虑|不安|忐忑|生气|疲惫|好累|累了|想你|心疼|震惊|意外|感到意外)(?:极了|死了|了|啊|呀|呢|啦|的)?$/u;
+
+// “特别”中的“别”不是否定。限定整句，避免逗号内外丢掉否定、假设或转述者。
+export function recallStateTags(input, { keywordInput = false } = {}) {
+  const text = String(input ?? '').trim();
+  if (!text || text.length > 200 || /[?“”‘’「」『』《》"？:：>＞]|(?:^|\s)'|'(?:\s|$)/u.test(text)) return [];
+  if (/如果|假如|要是|假设|比如|例如|举例|哪怕|并非|不是|据说|说过|写道|转述|告诉|(?:说|问|写)[，, ]|[吗么]/u.test(text)) return [];
+  const tokens = [];
+  const sentences = text.split(/[。！!；;\n]/u).map(s => s.trim()).filter(Boolean);
+  for (const s of sentences) {
+    const en = /^(?:i am|i['’]m|i feel)(?: (?:really|very|so|quite))? (happy|glad|sad|anxious|angry|tired|surprised)\.?$/iu.exec(s);
+    if (en) {
+      tokens.push(({ happy: '开心', glad: '高兴', sad: '难过', anxious: '焦虑', angry: '生气', tired: '疲惫', surprised: '震惊' })[en[1].toLowerCase()]);
+      continue;
+    }
+    // “好开心”单独成句可以省主语。另有上下文时，不能把“我妈 特别开心”
+    // 的后半段单独当作本人的心情。只有手动检索保留“地点 空格 心情”简写。
+    const parts = s.split(/[，, \t]+/u);
+    const last = parts.at(-1);
+    const feeling = DIRECT_FEELING.exec(last);
+    if (!feeling) continue;
+    if (parts.length > 1 || sentences.length > 1) {
+      const prefix = parts.slice(0, -1).join('');
+      if (/[他她它你谁说问写称不没未无假]|希望|是否|以为|想象|觉得/u.test(prefix)) continue;
+      const shorthand = keywordInput && sentences.length === 1 && parts.length === 2 &&
+        !/[，,我]/u.test(s) && /^(?:特别|非常|好|太|真|挺|很)/u.test(last);
+      if (!shorthand && !/^(?:今天|现在|此刻|这会儿|刚才)?我/u.test(last)) continue;
+    }
+    tokens.push(feeling[1]);
+  }
+  return affectTags(tokens.join('\n'));
+}
+
 /** 鲜活度 0~1：感官词 + 具体数量 / 时间的密度，按长度归一（短句里两个感官词就很鲜活）。 */
 export function vividness(text) {
   const s = String(text ?? '');
